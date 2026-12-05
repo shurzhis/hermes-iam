@@ -1,0 +1,44 @@
+/* ============================================================
+   Hermes-IAM · Consola Purple Team
+   Tema oscuro con acento púrpura (radar / telemetría).
+   ============================================================ */
+
+:root {
+  color-scheme: dark;
+  --bg: #0a0714;
+  --bg-panel: #110b20;
+  --bg-elevated: #1a1230;
+  --border: #2d2247;
+  --border-soft: #241b3b;
+  --text: #b9aed4;
+  --text-strong: #ece8f8;
+  --text-dim: #7a6fa3;
+  --accent: #a855f7;
+  --accent-soft: rgba(168, 85, 247, 0.14);
+  --danger: #f43f5e;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --mono: ui-monospace, 'JetBrains Mono', 'Fira Code', Consolas, monospace;
+  --sans: system-ui, 'Segoe UI', Roboto, sans-serif;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  font: 15px/1.5 var(--sans);
+  letter-spacing: 0.1px;
+  color: var(--text);
+  background: var(--bg);
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}

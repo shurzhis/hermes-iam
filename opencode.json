@@ -9,7 +9,7 @@
   "agent": {
     "frontend-dev": {
       "description": "Especialista en Vite, React, TypeScript y telemetría Purple Team",
-      "model": "opencode-go/gpt-6-luna",
+      "model": "opencode-go/glm-5.3",
       "prompt": "Activa tus skills react-purple-telemetry y purple-team-semgrep-jwt. Tu única área de escritura es frontend/; tienes prohibido tocar backend/."
     },
     "backend-iam": {
