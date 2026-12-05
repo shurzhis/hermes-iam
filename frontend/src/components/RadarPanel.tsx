@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { hermesApi, toApiErrorMessage } from '../api/client'
 import type { TelemetryIncident } from '../api/types'
+import { severityClass } from '../utils/severity'
 
 /**
  * Panel derecho: radar de telemetría en vivo.
@@ -24,21 +25,6 @@ const STATUS_LABELS: Record<RadarStatus, string> = {
   connecting: 'CONECTANDO · GET /telemetry',
   live: 'EN VIVO · GET /telemetry · cada 3 s',
   error: 'SIN CONEXIÓN · GET /telemetry',
-}
-
-function severityClass(severity: string): string {
-  switch (severity.toUpperCase()) {
-    case 'CRITICAL':
-    case 'ERROR':
-      return 'sev sev--critical'
-    case 'HIGH':
-      return 'sev sev--high'
-    case 'MEDIUM':
-    case 'WARN':
-      return 'sev sev--medium'
-    default:
-      return 'sev sev--low'
-  }
 }
 
 function formatTimestamp(timestamp: string): string {

@@ -335,12 +335,19 @@ async def _persist_fallback(
         )
 
 
-async def evaluate_iam_event_safe(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
+async def evaluate_iam_event_safe(
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    persist_fallback: bool = True,
+) -> dict[str, Any]:
     """
     Wrapper del contrato ``evaluate_iam_event``. NUNCA lanza excepciones.
 
     Devuelve las 7 claves del contrato + ``engine_invoked`` +
     ``persisted_by_engine`` (claves internas, ver docstring del módulo).
+    ``persist_fallback=False`` permite que un endpoint persista el fallback
+    con una política propia sin duplicar registros.
     """
     fn = _load_engine()
     if fn is not None:
@@ -373,9 +380,10 @@ async def evaluate_iam_event_safe(event_type: str, payload: dict[str, Any]) -> d
         degraded = await _fallback_evaluate(event_type, payload)
         return {**degraded, "engine_invoked": True, "persisted_by_engine": False}
 
-    # Motor no disponible: fallback con persistencia propia.
+    # Motor no disponible: fallback con persistencia propia opcional.
     result = await _fallback_evaluate(event_type, payload)
-    await _persist_fallback(event_type, payload, result)
+    if persist_fallback:
+        await _persist_fallback(event_type, payload, result)
     return {**result, "engine_invoked": False, "persisted_by_engine": False}
 
 

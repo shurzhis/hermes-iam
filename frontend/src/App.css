@@ -537,3 +537,118 @@
   border: 1px solid rgba(96, 165, 250, 0.35);
   color: #93c5fd;
 }
+
+/* ---------- Selector de modo (code / jwt / url) ---------- */
+
+.mode-selector {
+  display: flex;
+  gap: 6px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.mode-btn {
+  flex: 1;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 600 11px var(--mono);
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease;
+}
+
+.mode-btn:hover {
+  color: var(--text);
+}
+
+.mode-btn--active {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px rgba(168, 85, 247, 0.4);
+}
+
+/* ---------- Textarea de código ---------- */
+
+.field textarea.code-input {
+  width: 100%;
+  min-height: 120px;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text-strong);
+  font: 12.5px/1.5 var(--mono);
+  resize: vertical;
+}
+
+.field textarea.code-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-soft);
+}
+
+/* ---------- Hallazgos del auditor ---------- */
+
+.findings {
+  margin-top: 12px;
+}
+
+.findings__title {
+  margin: 0 0 8px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.findings__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.finding {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  padding: 10px 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--bg);
+}
+
+.finding__body {
+  flex: 1;
+  min-width: 0;
+}
+
+.finding__rule {
+  margin: 0;
+  font: 600 12.5px var(--mono);
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
+}
+
+.finding__meta {
+  margin: 2px 0 0;
+  font: 11.5px var(--mono);
+  color: var(--text-dim);
+  overflow-wrap: anywhere;
+}
+
+.finding__detail {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}

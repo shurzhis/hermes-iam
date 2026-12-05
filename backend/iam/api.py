@@ -6,6 +6,7 @@ Montada en la raíz de ``core.urls``. Endpoints iniciales:
 - POST /login               — auth con evaluación de riesgo IA (JWT HS256).
 - GET  /honeypot/admin-keys — señuelo; siempre 403 y persiste hallazgos.
 - GET  /telemetry           — telemetría para el dashboard (requiere Bearer).
+- POST /api/iam/audit-code  — auditoría de código, JWT y URLs.
 
 La evaluación de riesgo se delega a ``hermes_engine.graph.evaluate_iam_event``
 (contrato de 7 claves, CONTRACTS.md) a través de ``iam.engine_client``, que
@@ -16,6 +17,7 @@ está disponible: el arranque del servidor nunca se bloquea.
 from ninja import NinjaAPI
 
 from iam.routers import auth as auth_router
+from iam.routers import audit_code as audit_code_router
 from iam.routers import honeypot as honeypot_router
 from iam.routers import telemetry as telemetry_router
 
@@ -28,9 +30,11 @@ api = NinjaAPI(
     ),
 )
 
-# Routers montados en la raíz: /login, /honeypot/admin-keys, /telemetry.
+# Routers montados en la raíz: /login, /honeypot/admin-keys, /telemetry y
+# /api/iam/audit-code.
 api.add_router("", auth_router.router)
 api.add_router("", honeypot_router.router)
 api.add_router("", telemetry_router.router)
+api.add_router("", audit_code_router.router)
 
 __all__ = ["api"]

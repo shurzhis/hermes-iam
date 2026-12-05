@@ -8,6 +8,7 @@ from langgraph.graph import END, START, StateGraph
 
 from hermes_engine.nodes import (
     IAMState,
+    code_audit_node,
     fast_login_node,
     honeypot_context_node,
     llm_analysis_node,
@@ -15,11 +16,16 @@ from hermes_engine.nodes import (
     persist_result_node,
 )
 
-_SUPPORTED_EVENTS = {"LOGIN", "HONEYPOT"}
+_SUPPORTED_EVENTS = {"LOGIN", "HONEYPOT", "CODE_AUDIT"}
+_EVENT_ALIASES = {"AUDIT_CODE": "CODE_AUDIT"}
 
 
 def _route_event(state: IAMState) -> str:
-    return "login" if state["event_type"] == "LOGIN" else "honeypot"
+    if state["event_type"] == "LOGIN":
+        return "login"
+    if state["event_type"] == "HONEYPOT":
+        return "honeypot"
+    return "code_audit"
 
 
 def _route_login(state: IAMState) -> str:
@@ -30,6 +36,7 @@ def _build_graph():
     builder = StateGraph(IAMState)
     builder.add_node("login_context", login_context_node)
     builder.add_node("honeypot_context", honeypot_context_node)
+    builder.add_node("code_audit", code_audit_node)
     builder.add_node("fast_login", fast_login_node)
     builder.add_node("llm_analysis", llm_analysis_node)
     builder.add_node("persist_result", persist_result_node)
@@ -37,7 +44,11 @@ def _build_graph():
     builder.add_conditional_edges(
         START,
         _route_event,
-        {"login": "login_context", "honeypot": "honeypot_context"},
+        {
+            "login": "login_context",
+            "honeypot": "honeypot_context",
+            "code_audit": "code_audit",
+        },
     )
     builder.add_conditional_edges(
         "login_context",
@@ -45,6 +56,7 @@ def _build_graph():
         {"fast": "fast_login", "llm": "llm_analysis"},
     )
     builder.add_edge("honeypot_context", "llm_analysis")
+    builder.add_edge("code_audit", "persist_result")
     builder.add_edge("fast_login", "persist_result")
     builder.add_edge("llm_analysis", "persist_result")
     builder.add_edge("persist_result", END)
@@ -70,8 +82,9 @@ async def evaluate_iam_event(
     event_type: str,
     payload: dict,
 ) -> dict:
-    """Evalúa LOGIN/HONEYPOT y devuelve exactamente el contrato IAM público."""
-    normalized_event = event_type.strip().upper()
+    """Evalúa eventos soportados y devuelve exactamente el contrato IAM público."""
+    requested_event = event_type.strip().upper()
+    normalized_event = _EVENT_ALIASES.get(requested_event, requested_event)
     if normalized_event not in _SUPPORTED_EVENTS:
         return _unsupported_event_result(normalized_event)
 

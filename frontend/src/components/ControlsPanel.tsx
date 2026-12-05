@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { hermesApi, toApiErrorMessage } from '../api/client'
-import type { HoneypotKeysResponse, LoginResponse } from '../api/types'
+import type { AuditResponse, HoneypotKeysResponse, LoginResponse } from '../api/types'
+import { severityClass } from '../utils/severity'
 import EvaluationCard from './EvaluationCard'
 
 /**
@@ -12,8 +13,12 @@ import EvaluationCard from './EvaluationCard'
  *    El JWT sube al useState de App vía onLoginSuccess (NUNCA storage).
  *  - Honeytoken (botón rojo)                → GET /honeypot/admin-keys
  *    Simula a un atacante exfiltrando llaves señuelo: se llama SIN token.
+ *  - Auditor de código / JWT / URL          → POST /audit-code
+ *    Envía el JWT del useState actual como Bearer. El modo (code/jwt/url)
+ *    es solo UX: el backend discrimina por prefijo del code_snippet
+ *    (eyJ… / http(s)… / resto) según la skill purple-team-semgrep-jwt.
  *
- * Fase siguiente (placeholders): audit-code / audit-cloud / audit-linux.
+ * Fase siguiente (placeholders): audit-cloud / audit-linux.
  */
 
 interface ControlsPanelProps {
@@ -30,10 +35,29 @@ interface AuditorPlaceholder {
 }
 
 const AUDITORS: readonly AuditorPlaceholder[] = [
-  { id: 'audit-code', title: 'Auditor de código / JWT / URL', endpoint: 'POST /audit-code' },
   { id: 'audit-cloud', title: 'Auditoría Cloud (ALL/AWS/AZURE/GCP)', endpoint: 'POST /audit-cloud' },
   { id: 'audit-linux', title: 'Auditoría de host Linux', endpoint: 'POST /audit-linux' },
 ]
+
+type AuditCodeMode = 'code' | 'jwt' | 'url'
+
+interface AuditCodeModeOption {
+  id: AuditCodeMode
+  label: string
+}
+
+const AUDIT_CODE_MODES: readonly AuditCodeModeOption[] = [
+  { id: 'code', label: 'Código' },
+  { id: 'jwt', label: 'JWT' },
+  { id: 'url', label: 'URL' },
+]
+
+/** Ayuda por modo: comportamiento real del backend (skill purple-team-semgrep-jwt). */
+const AUDIT_CODE_HINTS: Record<AuditCodeMode, string> = {
+  code: 'Semgrep offline con rules/iam_appsec_rules.yaml (guarda el snippet como .tsx o .py).',
+  jwt: 'Audita cabecera y claims (alg: none, exp, jti) y prueba secretos débiles con PyJWT.',
+  url: 'Sondea CORS y el rechazo de alg: none (httpx, timeout 5 s, sin redirects).',
+}
 
 export default function ControlsPanel({ token, onLoginSuccess, onLogout }: ControlsPanelProps) {
   // ---- Login (POST /login) ----
@@ -49,6 +73,13 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
   const [honeypotLoading, setHoneypotLoading] = useState(false)
   const [honeypotError, setHoneypotError] = useState<string | null>(null)
   const [honeypotResult, setHoneypotResult] = useState<HoneypotKeysResponse | null>(null)
+
+  // ---- Auditor de código / JWT / URL (POST /audit-code) ----
+  const [auditMode, setAuditMode] = useState<AuditCodeMode>('code')
+  const [codeSnippet, setCodeSnippet] = useState('')
+  const [auditLoading, setAuditLoading] = useState(false)
+  const [auditError, setAuditError] = useState<string | null>(null)
+  const [auditResult, setAuditResult] = useState<AuditResponse | null>(null)
 
   async function handleLogin(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
@@ -81,6 +112,24 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
       setHoneypotError(toApiErrorMessage(error))
     } finally {
       setHoneypotLoading(false)
+    }
+  }
+
+  async function handleAuditCode(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    const snippet = codeSnippet.trim()
+    if (snippet.length === 0) return
+    setAuditError(null)
+    setAuditLoading(true)
+    try {
+      // JWT del useState actual: si existe, viaja como Authorization: Bearer.
+      const data = await hermesApi.auditCode({ code_snippet: snippet }, { token })
+      setAuditResult(data)
+    } catch (error) {
+      setAuditResult(null)
+      setAuditError(toApiErrorMessage(error))
+    } finally {
+      setAuditLoading(false)
     }
   }
 
@@ -194,7 +243,107 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
           )}
         </section>
 
-        {/* Auditores de código / nube / Linux — fase siguiente. */}
+        {/* Auditor de código / JWT / URL: siempre POST /audit-code con code_snippet. */}
+        <section className="control" aria-labelledby="control-audit-code-title">
+          <h2 id="control-audit-code-title">Auditor de código / JWT / URL</h2>
+          <code className="control__endpoint">POST /audit-code</code>
+          <form className="form" onSubmit={handleAuditCode}>
+            <div className="mode-selector" role="group" aria-label="Modo de auditoría">
+              {AUDIT_CODE_MODES.map((mode) => (
+                <button
+                  key={mode.id}
+                  type="button"
+                  className={`mode-btn${auditMode === mode.id ? ' mode-btn--active' : ''}`}
+                  aria-pressed={auditMode === mode.id}
+                  onClick={() => setAuditMode(mode.id)}
+                >
+                  {mode.label}
+                </button>
+              ))}
+            </div>
+            {auditMode === 'code' ? (
+              <label className="field">
+                <span>Fragmento de código</span>
+                <textarea
+                  className="code-input"
+                  rows={6}
+                  value={codeSnippet}
+                  onChange={(event) => setCodeSnippet(event.target.value)}
+                  placeholder={'// Pega el fragmento a auditar (JS/TS/React o Python)…'}
+                  spellCheck={false}
+                  required
+                />
+              </label>
+            ) : (
+              <label className="field">
+                <span>{auditMode === 'jwt' ? 'Token JWT' : 'URL objetivo'}</span>
+                <input
+                  value={codeSnippet}
+                  onChange={(event) => setCodeSnippet(event.target.value)}
+                  placeholder={
+                    auditMode === 'jwt'
+                      ? 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9…'
+                      : 'https://objetivo.example.com/api'
+                  }
+                  autoComplete="off"
+                  spellCheck={false}
+                  required
+                />
+              </label>
+            )}
+            <p className="control__hint">{AUDIT_CODE_HINTS[auditMode]}</p>
+            <button
+              type="submit"
+              className="btn btn--primary btn--full"
+              disabled={auditLoading || codeSnippet.trim().length === 0}
+            >
+              {auditLoading ? 'Auditando…' : 'Auditar'}
+            </button>
+          </form>
+          {auditError !== null && (
+            <p className="alert alert--error" role="alert">
+              {auditError}
+            </p>
+          )}
+          {auditResult !== null && (
+            <>
+              <EvaluationCard title="Evaluación · CODE_AUDIT" evaluation={auditResult} />
+              {auditResult.findings !== undefined && auditResult.findings.length > 0 && (
+                <div className="findings">
+                  <h3 className="findings__title">
+                    Hallazgos · {auditResult.total_issues ?? auditResult.findings.length}
+                  </h3>
+                  <ul className="findings__list">
+                    {auditResult.findings.map((finding, index) => (
+                      <li key={index} className="finding">
+                        <span className={severityClass(finding.severity)}>
+                          {finding.severity}
+                        </span>
+                        <div className="finding__body">
+                          <p className="finding__rule">
+                            {finding.issue ?? finding.rule ?? 'FINDING'}
+                          </p>
+                          {(finding.resource ?? finding.platform) !== undefined && (
+                            <p className="finding__meta">
+                              {finding.resource ?? finding.platform}
+                            </p>
+                          )}
+                          {(finding.detail ?? finding.message) !== undefined && (
+                            <p className="finding__detail">
+                              {finding.detail ?? finding.message}
+                            </p>
+                          )}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+            </>
+          )}
+        </section>
+
+        {/* Auditores de nube / Linux — fase siguiente. */}
         {AUDITORS.map((auditor) => (
           <section key={auditor.id} className="control control--placeholder">
             <h2>{auditor.title}</h2>

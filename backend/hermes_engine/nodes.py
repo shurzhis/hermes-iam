@@ -1,4 +1,4 @@
-"""Nodos LangGraph para los flujos LOGIN y HONEYPOT de Hermes-IAM."""
+"""Nodos LangGraph para LOGIN, HONEYPOT y CODE_AUDIT de Hermes-IAM."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from pgvector.django import CosineDistance
 from pydantic import BaseModel, Field
 
+from hermes_engine.auditors.code_jwt import audit_code
 from hermes_engine.behavior import build_behavior_vector
 from hermes_engine.mcp_tools.notifier import notify_developers_attack
 from iam.models import SecurityFinding, TelemetryLog, User
@@ -301,6 +302,76 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
     return _apply_guardrails(state, assessment).model_dump()
 
 
+_AUDIT_SEVERITY_RISK = {
+    "CRITICAL": 100.0,
+    "HIGH": 80.0,
+    "MEDIUM": 50.0,
+    "LOW": 20.0,
+}
+
+
+async def code_audit_node(state: IAMState) -> IAMState:
+    payload = state["payload"]
+    raw_content = (
+        payload.get("code_snippet")
+        or payload.get("snippet")
+        or payload.get("token")
+        or payload.get("url")
+        or ""
+    )
+    findings = await audit_code(str(raw_content))
+    if not findings:
+        return {
+            "user": None,
+            "behavior_anomaly": False,
+            "decision": "ALLOW",
+            "risk_score": 0.0,
+            "attack_detected": False,
+            "attack_type": None,
+            "ai_diagnosis": (
+                "No se recibió contenido para auditar."
+                if not str(raw_content).strip()
+                else "No se detectaron vulnerabilidades en el contenido auditado."
+            ),
+            "remediation": None,
+            "alert_dispatched": False,
+        }
+
+    ranked = sorted(
+        findings,
+        key=lambda item: _AUDIT_SEVERITY_RISK[item["severity"]],
+        reverse=True,
+    )
+    risk_score = max(_AUDIT_SEVERITY_RISK[item["severity"]] for item in ranked)
+    decision: Decision = (
+        "BLOCK_AND_REVOKE"
+        if risk_score >= 70.0
+        else "REQUIRE_MFA"
+        if risk_score >= 35.0
+        else "ALLOW"
+    )
+    diagnosis_items = [
+        f"[{item['severity']}] {item['attack_type']}: {item['message']}"
+        + (f" (línea {item['line']})" if item["line"] else "")
+        for item in ranked[:10]
+    ]
+    if len(ranked) > 10:
+        diagnosis_items.append(f"y {len(ranked) - 10} hallazgos adicionales")
+    remediations = list(dict.fromkeys(item["remediation"] for item in ranked))
+
+    return {
+        "user": None,
+        "behavior_anomaly": False,
+        "decision": decision,
+        "risk_score": risk_score,
+        "attack_detected": True,
+        "attack_type": ranked[0]["attack_type"],
+        "ai_diagnosis": "; ".join(diagnosis_items),
+        "remediation": " ".join(remediations),
+        "alert_dispatched": False,
+    }
+
+
 def _severity(risk_score: float) -> str:
     if risk_score >= 90.0:
         return SecurityFinding.Severity.CRITICAL
@@ -387,6 +458,7 @@ async def persist_result_node(state: IAMState) -> IAMState:
 __all__ = [
     "BEHAVIOR_DISTANCE_THRESHOLD",
     "IAMState",
+    "code_audit_node",
     "fast_login_node",
     "honeypot_context_node",
     "llm_analysis_node",

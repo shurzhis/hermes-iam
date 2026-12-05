@@ -25,6 +25,27 @@ class LoginOut(Schema):
     detail: str | None = None
 
 
+class AuditCodeIn(Schema):
+    """Contenido a auditar; se usa el primer campo no vacío en este orden."""
+
+    code: str | None = Field(None, description="Fragmento de código para Semgrep")
+    jwt: str | None = Field(None, description="JWT para auditoría de cabecera y claims")
+    url: str | None = Field(None, description="URL HTTP(S) para auditoría dinámica")
+    contenido: str | None = Field(None, description="Contenido genérico alternativo")
+
+
+class AuditCodeOut(Schema):
+    """Resultado del contrato ``evaluate_iam_event``."""
+
+    decision: str
+    risk_score: float
+    attack_detected: bool
+    attack_type: str | None = None
+    ai_diagnosis: str
+    remediation: str | None = None
+    alert_dispatched: bool
+
+
 class TelemetryOut(Schema):
     """Un registro de telemetría tal como lo consume el dashboard."""
 
@@ -48,6 +69,8 @@ class TelemetryListOut(Schema):
 
 
 __all__ = [
+    "AuditCodeIn",
+    "AuditCodeOut",
     "LoginIn",
     "LoginOut",
     "TelemetryListOut",
