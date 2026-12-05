@@ -13,6 +13,7 @@ Cubierto:
 - GET /honeypot/admin-keys: 403 + telemetría + hallazgo (con y sin canario).
 - GET /telemetry: 401 sin token, 401 con token inválido, 200 con datos.
 - POST /api/iam/audit-linux: evaluación, telemetría/hallazgo y redacción de clave.
+- Remediation multi-línea íntegra en auditorías y ambas rutas de telemetría.
 - CORS: preflight para http://localhost:5173 (rama sync y async del middleware).
 """
 
@@ -23,10 +24,19 @@ from django.test import AsyncClient, Client, TestCase
 from iam import engine_client
 from iam.models import SecurityFinding, TelemetryLog, User
 from iam.routers.honeypot import HONEYTOKEN_CANARY
-from iam.security import decode_access_token
+from iam.security import create_access_token, decode_access_token
 
 _BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) Firefox/125.0"
 _ALLOWED_ORIGIN = "http://localhost:5173"
+_MULTILINE_REMEDIATION = (
+    "Aplica la configuración corregida:\n"
+    "```bash\n"
+    "if [ \"$(id -u)\" -eq 0 ]; then\n"
+    "  printf '%s\\n' \"revisado\"\n"
+    "fi\n"
+    "```\n"
+    "Ruta: C:\\seguridad\\iam\n"
+)
 
 
 class ForceFallbackMixin:
@@ -74,6 +84,20 @@ class EngineClientUnitTests(TestCase):
         self.assertIsNone(result["attack_type"])
         self.assertIsNone(result["remediation"])
         self.assertTrue(result["alert_dispatched"])
+
+    def test_normalize_preserves_multiline_remediation(self):
+        result = engine_client._normalize_result(
+            {
+                "decision": "BLOCK_AND_REVOKE",
+                "risk_score": 90.0,
+                "attack_detected": True,
+                "attack_type": "REMEDIATION_TEST",
+                "ai_diagnosis": "Hallazgo de prueba.",
+                "remediation": _MULTILINE_REMEDIATION,
+                "alert_dispatched": False,
+            }
+        )
+        self.assertEqual(result["remediation"], _MULTILINE_REMEDIATION)
 
     def test_normalize_rejects_invalid_contract(self):
         self.assertIsNone(engine_client._normalize_result(None))
@@ -245,6 +269,7 @@ class TelemetryEndpointTests(ForceFallbackMixin, TestCase):
         self.assertEqual(item["event_type"], "LOGIN")
         self.assertEqual(item["username"], "dave")
         self.assertEqual(item["decision"], "ALLOW")
+        self.assertIsNone(item["remediation"])
 
         # Filtro por tipo de evento ausente en esta sesión.
         response = await client.get(
@@ -311,6 +336,87 @@ class LinuxAuditEndpointTests(TestCase):
         self.assertNotIn(secret, finding.ai_diagnosis)
         self.assertNotIn(secret, finding.remediation)
         self.assertIn("[REDACTED]", finding.ai_diagnosis)
+
+
+class RemediationPreservationTests(TestCase):
+    async def test_audit_and_telemetry_preserve_multiline_remediation(self):
+        client = AsyncClient()
+        cases = (
+            (
+                "/api/iam/audit-code",
+                "iam.routers.audit_code.evaluate_iam_event_safe",
+                {"code": "print('inseguro')"},
+                "CODE_AUDIT",
+            ),
+            (
+                "/api/iam/audit-linux",
+                "iam.routers.audit_linux.evaluate_iam_event_safe",
+                {
+                    "host": "10.0.0.15",
+                    "port": 22,
+                    "username": "auditor",
+                    "password": "SecretPass!",
+                    "simulated": True,
+                },
+                "LINUX_AUDIT",
+            ),
+            (
+                "/api/iam/audit-cloud",
+                "iam.routers.audit_cloud.evaluate_iam_event_safe",
+                {"provider": "AWS", "profile": None, "simulated": True},
+                "CLOUD_AUDIT",
+            ),
+        )
+
+        for path, evaluate_target, request_data, event_type in cases:
+            with self.subTest(endpoint=path):
+                with patch(evaluate_target, new_callable=AsyncMock) as evaluate_mock:
+                    evaluate_mock.return_value = {
+                        "decision": "BLOCK_AND_REVOKE",
+                        "risk_score": 90.0,
+                        "attack_detected": True,
+                        "attack_type": "REMEDIATION_TEST",
+                        "ai_diagnosis": "Hallazgo de prueba.",
+                        "remediation": _MULTILINE_REMEDIATION,
+                        "alert_dispatched": False,
+                        "persisted_by_engine": False,
+                    }
+                    response = await client.post(
+                        path,
+                        request_data,
+                        content_type="application/json",
+                    )
+
+                self.assertEqual(
+                    response.status_code,
+                    200,
+                    msg=f"{path}: {response.content!r}",
+                )
+                self.assertEqual(
+                    response.json()["remediation"], _MULTILINE_REMEDIATION
+                )
+                finding = await SecurityFinding.objects.aget(event_type=event_type)
+                self.assertEqual(finding.remediation, _MULTILINE_REMEDIATION)
+
+        user = await _create_user("remediation", "RemediationPass!")
+        token = create_access_token(user)
+        headers = {"Authorization": f"Bearer {token}"}
+
+        for telemetry_path in ("/telemetry", "/api/iam/telemetry"):
+            with self.subTest(endpoint=telemetry_path):
+                response = await client.get(
+                    f"{telemetry_path}?limit=10",
+                    headers=headers,
+                )
+                self.assertEqual(response.status_code, 200)
+                body = response.json()
+                self.assertEqual(body["count"], 3)
+                items = {item["event_type"]: item for item in body["items"]}
+                for event_type in ("CODE_AUDIT", "LINUX_AUDIT", "CLOUD_AUDIT"):
+                    self.assertEqual(
+                        items[event_type]["remediation"],
+                        _MULTILINE_REMEDIATION,
+                    )
 
 
 class CorsMiddlewareTests(TestCase):

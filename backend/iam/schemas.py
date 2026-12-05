@@ -1,7 +1,7 @@
 """Esquemas Pydantic v2 (django-ninja) de la API de ``iam``."""
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from ninja import Field, Schema
 from pydantic import SecretStr
@@ -69,6 +69,26 @@ class AuditLinuxOut(Schema):
     alert_dispatched: bool
 
 
+class AuditCloudIn(Schema):
+    """Alcance de POST /api/iam/audit-cloud."""
+
+    provider: Literal["ALL", "AWS", "AZURE", "GCP"]
+    profile: str | None = Field(None, min_length=1, max_length=128)
+    simulated: bool = True
+
+
+class AuditCloudOut(Schema):
+    """Resultado del contrato ``evaluate_iam_event`` para ``CLOUD_AUDIT``."""
+
+    decision: str
+    risk_score: float
+    attack_detected: bool
+    attack_type: str | None = None
+    ai_diagnosis: str
+    remediation: str | None = None
+    alert_dispatched: bool
+
+
 class TelemetryOut(Schema):
     """Un registro de telemetría tal como lo consume el dashboard."""
 
@@ -82,16 +102,25 @@ class TelemetryOut(Schema):
     payload: dict[str, Any]
     timestamp: datetime
     username: str | None = None
+    remediation: str | None = Field(
+        default=None,
+        description=(
+            "Remediación íntegra del hallazgo más reciente; conserva saltos "
+            "de línea, espacios y bloques Markdown sin doble serialización."
+        ),
+    )
 
 
 class TelemetryListOut(Schema):
-    """Respuesta de GET /telemetry."""
+    """Respuesta de GET /telemetry y su alias /api/iam/telemetry."""
 
     count: int
     items: list[TelemetryOut]
 
 
 __all__ = [
+    "AuditCloudIn",
+    "AuditCloudOut",
     "AuditCodeIn",
     "AuditCodeOut",
     "AuditLinuxIn",

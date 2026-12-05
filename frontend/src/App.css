@@ -132,16 +132,6 @@
   color: var(--text-dim);
 }
 
-.control__placeholder {
-  height: 56px;
-  margin-top: 14px;
-  border: 1px dashed var(--border);
-  border-radius: 8px;
-  background:
-    linear-gradient(135deg, rgba(168, 85, 247, 0.04), transparent 55%),
-    repeating-linear-gradient(-45deg, transparent 0 10px, rgba(168, 85, 247, 0.03) 10px 20px);
-}
-
 /* ---------- Formulario de login ---------- */
 
 .form {
@@ -375,6 +365,79 @@
   overflow-wrap: anywhere;
 }
 
+/* ---------- Bloque de remediación / parche copiable ---------- */
+
+.remediation {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.remediation__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px 5px 10px;
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--bg-elevated);
+}
+
+.remediation__tag {
+  font: 600 10px var(--mono);
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.remediation__copy {
+  padding: 4px 10px;
+  border: 1px solid rgba(168, 85, 247, 0.45);
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font: 600 11px var(--mono);
+  letter-spacing: 0.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.remediation__copy:hover {
+  border-color: var(--accent);
+}
+
+.remediation__copy:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Feedback "Copiado ✓" (navigator.clipboard.writeText OK). */
+.remediation__copy--ok {
+  border-color: rgba(52, 211, 153, 0.5);
+  background: rgba(52, 211, 153, 0.14);
+  color: var(--ok);
+}
+
+/* Clipboard API no disponible o permiso denegado. */
+.remediation__copy--err {
+  border-color: rgba(244, 63, 94, 0.5);
+  background: rgba(244, 63, 94, 0.14);
+  color: var(--danger);
+}
+
+.remediation__code {
+  margin: 0;
+  padding: 10px 12px;
+  max-height: 240px;
+  overflow: auto;
+  font: 12px/1.55 var(--mono);
+  color: var(--text-strong);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 /* ---------- Radar ---------- */
 
 .radar-screen {
@@ -486,6 +549,64 @@
 
 .incidents tbody tr:hover {
   background: rgba(168, 85, 247, 0.05);
+}
+
+/* ---------- Detalles expandibles del incidente ---------- */
+
+.incident__toggle {
+  margin-right: 6px;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-dim);
+  font: 11px/1.6 var(--mono);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.incident__toggle:hover,
+.incident--open .incident__toggle {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.incident__toggle:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.incident--open td {
+  background: rgba(168, 85, 247, 0.07);
+}
+
+.incident-detail td {
+  padding: 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.incident-detail__body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px 14px;
+  background: rgba(168, 85, 247, 0.05);
+}
+
+.incident-detail__label {
+  margin: 0;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1.2px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.incident-detail__diag {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-strong);
+  overflow-wrap: anywhere;
 }
 
 .mono {

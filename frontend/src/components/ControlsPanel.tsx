@@ -1,7 +1,12 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { hermesApi, toApiErrorMessage } from '../api/client'
-import type { AuditResponse, HoneypotKeysResponse, LoginResponse } from '../api/types'
+import type {
+  AuditResponse,
+  CloudProvider,
+  HoneypotKeysResponse,
+  LoginResponse,
+} from '../api/types'
 import EvaluationCard from './EvaluationCard'
 import FindingsList from './FindingsList'
 
@@ -25,8 +30,12 @@ const DEFAULT_SSH_PORT = 22
  *    simulado. La contraseña vive SOLO en useState durante el formulario
  *    y se limpia tras cada envío (nunca localStorage/sessionStorage).
  *    El JWT actual viaja como Authorization: Bearer.
+ *  - Auditoría Cloud IAM                    → POST /audit-cloud
+ *    Selector ALL/AWS/AZURE/GCP + perfil/cuenta opcional + checkbox de
+ *    modo simulado (marcado por defecto). El JWT actual viaja como
+ *    Authorization: Bearer.
  *
- * Fase siguiente (placeholder): audit-cloud.
+ * Todos los controles de la skill react-purple-telemetry están activos.
  */
 
 interface ControlsPanelProps {
@@ -36,15 +45,16 @@ interface ControlsPanelProps {
   onLogout: () => void
 }
 
-interface AuditorPlaceholder {
-  id: string
-  title: string
-  endpoint: string
-}
+/** Proveedores del selector de nube (skill react-purple-telemetry). */
+const CLOUD_PROVIDERS: readonly CloudProvider[] = ['ALL', 'AWS', 'AZURE', 'GCP']
 
-const AUDITORS: readonly AuditorPlaceholder[] = [
-  { id: 'audit-cloud', title: 'Auditoría Cloud (ALL/AWS/AZURE/GCP)', endpoint: 'POST /audit-cloud' },
-]
+/** Pista del campo perfil/cuenta según el proveedor seleccionado. */
+const CLOUD_PROFILE_PLACEHOLDERS: Record<CloudProvider, string> = {
+  ALL: 'p. ej. default · se aplica a cada proveedor',
+  AWS: 'Perfil AWS · p. ej. default, production',
+  AZURE: 'Cuenta/suscripción Azure · p. ej. 00000000-1111-…',
+  GCP: 'Proyecto GCP · p. ej. hermes-prod',
+}
 
 type AuditCodeMode = 'code' | 'jwt' | 'url'
 
@@ -99,6 +109,14 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
   const [linuxLoading, setLinuxLoading] = useState(false)
   const [linuxError, setLinuxError] = useState<string | null>(null)
   const [linuxResult, setLinuxResult] = useState<AuditResponse | null>(null)
+
+  // ---- Auditoría Cloud IAM (POST /audit-cloud) ----
+  const [cloudProvider, setCloudProvider] = useState<CloudProvider>('ALL')
+  const [cloudProfile, setCloudProfile] = useState('')
+  const [cloudSimulated, setCloudSimulated] = useState(true)
+  const [cloudLoading, setCloudLoading] = useState(false)
+  const [cloudError, setCloudError] = useState<string | null>(null)
+  const [cloudResult, setCloudResult] = useState<AuditResponse | null>(null)
 
   async function handleLogin(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
@@ -181,6 +199,30 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
       // en cuanto termina la petición (nunca se persistió en storage).
       setLinuxPassword('')
       setLinuxLoading(false)
+    }
+  }
+
+  async function handleAuditCloud(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    setCloudError(null)
+    setCloudLoading(true)
+    try {
+      // El JWT actual del useState viaja como Authorization: Bearer.
+      const data = await hermesApi.auditCloud(
+        {
+          provider: cloudProvider,
+          // AuditCloudIn espera null cuando no se indica perfil/cuenta.
+          profile: cloudProfile.trim().length > 0 ? cloudProfile.trim() : null,
+          simulated: cloudSimulated,
+        },
+        { token },
+      )
+      setCloudResult(data)
+    } catch (error) {
+      setCloudResult(null)
+      setCloudError(toApiErrorMessage(error))
+    } finally {
+      setCloudLoading(false)
     }
   }
 
@@ -369,6 +411,82 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
           )}
         </section>
 
+        {/* Auditoría Cloud IAM: POST /audit-cloud con el JWT actual.
+            Selector ALL/AWS/AZURE/GCP + perfil/cuenta opcional + modo simulado. */}
+        <section className="control" aria-labelledby="control-audit-cloud-title">
+          <h2 id="control-audit-cloud-title">Auditoría Cloud IAM</h2>
+          <code className="control__endpoint">POST /audit-cloud</code>
+          <p className="control__hint">
+            Postura de identidades del proveedor: usuarios, roles y permisos
+            excesivos. En modo simulado no se usan credenciales reales.
+          </p>
+          <form className="form" onSubmit={handleAuditCloud}>
+            <div className="mode-selector" role="group" aria-label="Proveedor de nube">
+              {CLOUD_PROVIDERS.map((provider) => (
+                <button
+                  key={provider}
+                  type="button"
+                  className={`mode-btn${cloudProvider === provider ? ' mode-btn--active' : ''}`}
+                  aria-pressed={cloudProvider === provider}
+                  onClick={() => setCloudProvider(provider)}
+                >
+                  {provider}
+                </button>
+              ))}
+            </div>
+            <label className="field">
+              <span>Perfil / cuenta (opcional)</span>
+              <input
+                value={cloudProfile}
+                onChange={(event) => setCloudProfile(event.target.value)}
+                placeholder={CLOUD_PROFILE_PLACEHOLDERS[cloudProvider]}
+                maxLength={128}
+                autoComplete="off"
+                spellCheck={false}
+              />
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={cloudSimulated}
+                onChange={(event) => setCloudSimulated(event.target.checked)}
+              />
+              <span>Modo simulado · sin acceso real al proveedor</span>
+            </label>
+            <button
+              type="submit"
+              className="btn btn--primary btn--full"
+              disabled={cloudLoading || token === null}
+            >
+              {cloudLoading
+                ? 'Auditando nube…'
+                : `Auditar ${cloudProvider}${cloudSimulated ? ' (simulado)' : ' (acceso real)'}`}
+            </button>
+          </form>
+          {token === null && (
+            <p className="control__hint">
+              Requiere sesión activa: el JWT actual viaja como Authorization:
+              Bearer. Inicia sesión arriba para habilitar la auditoría.
+            </p>
+          )}
+          {cloudError !== null && (
+            <p className="alert alert--error" role="alert">
+              {cloudError}
+            </p>
+          )}
+          {cloudResult !== null && (
+            <>
+              <EvaluationCard title="Evaluación · CLOUD_AUDIT" evaluation={cloudResult} />
+              {cloudResult.findings !== undefined && (
+                <FindingsList
+                  findings={cloudResult.findings}
+                  total={cloudResult.total_issues}
+                />
+              )}
+            </>
+          )}
+        </section>
+
         {/* Auditoría de host Linux (SSH): POST /audit-linux con JWT actual.
             La contraseña es estado temporal en memoria y se limpia tras el envío. */}
         <section className="control" aria-labelledby="control-audit-linux-title">
@@ -469,15 +587,6 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
             </>
           )}
         </section>
-
-        {/* Auditor de nube — fase siguiente. */}
-        {AUDITORS.map((auditor) => (
-          <section key={auditor.id} className="control control--placeholder">
-            <h2>{auditor.title}</h2>
-            <code className="control__endpoint">{auditor.endpoint}</code>
-            <div className="control__placeholder" />
-          </section>
-        ))}
       </div>
     </aside>
   )

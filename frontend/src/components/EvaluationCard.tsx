@@ -1,8 +1,12 @@
 import type { HermesEvaluation, IamDecision } from '../api/types'
+import RemediationBlock from './RemediationBlock'
 
 /**
  * Tarjeta reutilizable: resumen de la evaluación de Hermes para un evento
- * (contrato `evaluate_iam_event` de CONTRACTS.md).
+ * (contrato `evaluate_iam_event` de CONTRACTS.md). La remediación se
+ * renderiza como bloque monoespaciado con botón "Copiar parche"
+ * (navigator.clipboard.writeText) para llevarse de inmediato el código,
+ * JWT o configuración corregida.
  */
 
 interface EvaluationCardProps {
@@ -49,10 +53,12 @@ export default function EvaluationCard({ title, evaluation }: EvaluationCardProp
           <dt>Diagnóstico IA</dt>
           <dd>{evaluation.ai_diagnosis ?? '—'}</dd>
         </div>
-        {evaluation.remediation !== null && evaluation.remediation !== undefined && (
+        {typeof evaluation.remediation === 'string' && evaluation.remediation.trim().length > 0 && (
           <div className="eval-card__row eval-card__row--full">
             <dt>Remediación</dt>
-            <dd>{evaluation.remediation}</dd>
+            <dd>
+              <RemediationBlock remediation={evaluation.remediation} />
+            </dd>
           </div>
         )}
         <div className="eval-card__row">

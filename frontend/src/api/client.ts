@@ -116,7 +116,11 @@ export const hermesApi = {
     return request('POST', '/audit-code', payload, options)
   },
 
-  /** POST /audit-cloud — proveedor ALL/AWS/AZURE/GCP + policy JSON opcional. */
+  /**
+   * POST /audit-cloud — postura IAM multi-nube (ALL/AWS/AZURE/GCP).
+   * Perfil/cuenta opcional + modo simulado; el JWT actual del useState
+   * se envía como `Authorization: Bearer …`.
+   */
   auditCloud(payload: AuditCloudPayload, options: RequestOptions = {}): Promise<AuditResponse> {
     return request('POST', '/audit-cloud', payload, options)
   },

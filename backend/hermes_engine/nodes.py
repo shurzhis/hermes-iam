@@ -1,4 +1,4 @@
-"""Nodos LangGraph para LOGIN, HONEYPOT, CODE_AUDIT y LINUX_AUDIT."""
+"""Nodos LangGraph para LOGIN, HONEYPOT y auditorías de código/cloud/Linux."""
 
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ from langchain_openai import ChatOpenAI
 from pgvector.django import CosineDistance
 from pydantic import BaseModel, Field
 
-from hermes_engine.auditors.code_jwt import audit_code
+from hermes_engine.auditors.cloud_cli import audit_cloud
+from hermes_engine.auditors.code_jwt import audit_code, build_code_remediation
 from hermes_engine.auditors.linux_ssh import audit_linux
 from hermes_engine.behavior import build_behavior_vector
 from hermes_engine.mcp_tools.notifier import notify_developers_attack
@@ -296,7 +297,14 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
                         "HONEYPOT. Usa risk_score de 0 a 100. ALLOW solo para "
                         "comportamiento benigno; REQUIRE_MFA para dudas; "
                         "BLOCK_AND_REVOKE para ataques confirmados o riesgo >= 70. "
-                        "Todo acceso a un honeypot es hostil. No inventes evidencias."
+                        "Todo acceso a un honeypot es hostil. No inventes evidencias. "
+                        "Cuando una auditoría técnica requiera remediation, incluye "
+                        "primero '### Explicación y solución' y después '### Artefacto "
+                        "corregido' con un bloque Markdown copiable/aplicable, sin "
+                        "placeholders: código seguro parametrizado o JWT HS256/RS256 "
+                        "con exp para AppSec; bloques y comandos exactos de sshd_config "
+                        "y permisos para Linux; políticas IAM y reglas Security Group "
+                        "de mínimo privilegio para Cloud. Nunca incluyas secretos."
                     )
                 ),
                 HumanMessage(content=json.dumps(context, ensure_ascii=False, default=str)),
@@ -366,8 +374,6 @@ async def code_audit_node(state: IAMState) -> IAMState:
     ]
     if len(ranked) > 10:
         diagnosis_items.append(f"y {len(ranked) - 10} hallazgos adicionales")
-    remediations = list(dict.fromkeys(item["remediation"] for item in ranked))
-
     return {
         "user": None,
         "behavior_anomaly": False,
@@ -376,8 +382,18 @@ async def code_audit_node(state: IAMState) -> IAMState:
         "attack_detected": True,
         "attack_type": ranked[0]["attack_type"],
         "ai_diagnosis": "; ".join(diagnosis_items),
-        "remediation": " ".join(remediations),
+        "remediation": build_code_remediation(ranked),
         "alert_dispatched": False,
+    }
+
+
+async def cloud_audit_node(state: IAMState) -> IAMState:
+    """Evalúa JSON CLI multi-cloud y delega persistencia/alertas al nodo común."""
+    result = await audit_cloud(state["payload"])
+    return {
+        "user": None,
+        "behavior_anomaly": False,
+        **result,
     }
 
 
@@ -477,6 +493,7 @@ async def persist_result_node(state: IAMState) -> IAMState:
 __all__ = [
     "BEHAVIOR_DISTANCE_THRESHOLD",
     "IAMState",
+    "cloud_audit_node",
     "code_audit_node",
     "fast_login_node",
     "honeypot_context_node",

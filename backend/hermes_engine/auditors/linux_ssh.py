@@ -6,6 +6,7 @@ import asyncio
 import logging
 import os
 import re
+import shlex
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -140,6 +141,7 @@ class _Finding:
     weight: float
     message: str
     remediation: str
+    resource: str = ""
 
 
 class _AuditUnavailable(RuntimeError):
@@ -680,6 +682,7 @@ def _listener_findings(raw_listeners: str) -> list[_Finding]:
                     40.0,
                     f"{service} escucha en todas las interfaces (puerto {port}, {process_name}).",
                     f"Deshabilitar el servicio del puerto {port} o limitarlo por interfaz y firewall tras validar su necesidad.",
+                    resource=str(port),
                 )
             )
     return findings
@@ -703,9 +706,78 @@ def _suid_findings(raw_suid: str) -> list[_Finding]:
                 40.0,
                 f"Binario SUID con potencial de escalada de privilegios: {path}.",
                 f"Retirar el bit SUID de {path} si no está estrictamente justificado y verificar su integridad.",
+                resource=path,
             )
         )
     return findings
+
+
+def _linux_remediation_artifact(finding: _Finding) -> str:
+    """Genera hardening aplicable y evita interpolar rutas remotas sin quoting."""
+    if finding.attack_type.startswith("SSH_"):
+        return """### sshd_config endurecido: /etc/ssh/sshd_config.d/99-hermes-hardening.conf
+```ini
+PermitRootLogin no
+PasswordAuthentication no
+```
+
+### Aplicar y validar OpenSSH
+```bash
+sudo tee /etc/ssh/sshd_config.d/99-hermes-hardening.conf >/dev/null <<'EOF'
+PermitRootLogin no
+PasswordAuthentication no
+EOF
+sudo chown root:root /etc/ssh/sshd_config.d/99-hermes-hardening.conf
+sudo chmod 0644 /etc/ssh/sshd_config.d/99-hermes-hardening.conf
+sudo sshd -t
+sudo systemctl reload sshd 2>/dev/null || sudo systemctl reload ssh
+```"""
+    if finding.attack_type.startswith("SHADOW_"):
+        return """### Permisos mínimos para /etc/shadow
+```bash
+sudo chown root:root /etc/shadow
+sudo chmod 0600 /etc/shadow
+sudo stat -c '%a %U:%G %n' /etc/shadow
+```"""
+    if finding.attack_type == "INSECURE_NETWORK_SERVICE_EXPOSED":
+        try:
+            port = int(finding.resource)
+        except ValueError:
+            port = 23
+        if not 1 <= port <= 65535:
+            port = 23
+        return f"""### Bloqueo del servicio expuesto en el puerto {port}
+```bash
+sudo ufw deny {port}
+sudo ss -tulpn | grep -E ':{port}\\b'
+```"""
+    if finding.attack_type == "DANGEROUS_SUID_BINARY":
+        path = shlex.quote(finding.resource or "/usr/local/bin/find")
+        return f"""### Retirar SUID y verificar integridad de {path}
+```bash
+sudo chmod u-s -- {path}
+sudo stat -c '%a %U:%G %n' -- {path}
+sha256sum -- {path}
+```"""
+    return """### Validación defensiva posterior al hardening
+```bash
+sudo sshd -t
+sudo stat -c '%a %U:%G %n' /etc/shadow
+sudo ss -tulpn
+```"""
+
+
+def _build_linux_remediation(findings: list[_Finding]) -> str:
+    explanations = list(dict.fromkeys(finding.remediation for finding in findings))
+    artifacts = list(
+        dict.fromkeys(_linux_remediation_artifact(finding) for finding in findings)
+    )
+    return (
+        "### Explicación y solución\n- "
+        + "\n- ".join(explanations)
+        + "\n\n"
+        + "\n\n".join(artifacts)
+    )
 
 
 def _evaluate_snapshot(snapshot: _Snapshot) -> dict[str, Any]:
@@ -756,8 +828,6 @@ def _evaluate_snapshot(snapshot: _Snapshot) -> dict[str, Any]:
         diagnosis_items.append(
             "telemetría parcial: " + "; ".join(snapshot.errors[:3])
         )
-    remediations = list(dict.fromkeys(finding.remediation for finding in findings))
-
     return _contract_result(
         decision=decision,
         risk_score=risk_score,
@@ -767,7 +837,7 @@ def _evaluate_snapshot(snapshot: _Snapshot) -> dict[str, Any]:
             f"Auditoría {mode} de {snapshot.target} con {len(findings)} hallazgos: "
             + " ".join(diagnosis_items)
         ),
-        remediation=" ".join(remediations),
+        remediation=_build_linux_remediation(findings),
     )
 
 

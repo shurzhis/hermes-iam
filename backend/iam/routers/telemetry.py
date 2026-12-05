@@ -1,5 +1,5 @@
 """
-GET /telemetry — telemetría de eventos IAM para el dashboard Purple Team.
+GET /telemetry (alias /api/iam/telemetry) — eventos IAM para Purple Team.
 
 Protegido con ``HermesAuth`` (JWT Bearer HS256). Devuelve los registros más
 recientes primero con filtros opcionales por tipo de evento, decisión y
@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from typing import Literal
 
+from django.db.models import OuterRef, Subquery
 from django.http import HttpRequest
 from ninja import Query, Router
 
-from iam.models import TelemetryLog
+from iam.models import SecurityFinding, TelemetryLog
 from iam.schemas import TelemetryListOut, TelemetryOut
 from iam.security import HermesAuth
 
@@ -24,6 +25,11 @@ EventFilter = Literal["LOGIN", "HONEYPOT", "CODE_AUDIT", "AWS_AUDIT", "CLOUD_AUD
 DecisionFilter = Literal["ALLOW", "REQUIRE_MFA", "BLOCK_AND_REVOKE"]
 
 
+@router.get(
+    "/api/iam/telemetry",
+    response=TelemetryListOut,
+    include_in_schema=False,
+)
 @router.get(
     "/telemetry",
     response=TelemetryListOut,
@@ -40,7 +46,14 @@ async def list_telemetry(
     decision: DecisionFilter | None = Query(None, description="Filtra por decisión del motor"),
     attack_detected: bool | None = Query(None, description="Solo ataques detectados"),
 ) -> TelemetryListOut:
-    queryset = TelemetryLog.objects.select_related("user").all()
+    latest_remediation = (
+        SecurityFinding.objects.filter(telemetry_log=OuterRef("pk"))
+        .order_by("-timestamp", "-pk")
+        .values("remediation")[:1]
+    )
+    queryset = TelemetryLog.objects.select_related("user").annotate(
+        remediation=Subquery(latest_remediation)
+    )
     if event_type is not None:
         queryset = queryset.filter(event_type=event_type)
     if decision is not None:
@@ -64,6 +77,7 @@ async def list_telemetry(
                 payload=log.payload,
                 timestamp=log.timestamp,
                 username=log.user.username if log.user else None,
+                remediation=log.remediation,
             )
         )
 

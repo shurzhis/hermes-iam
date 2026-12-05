@@ -15,6 +15,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+from textwrap import dedent
 from typing import Any, Literal, TypedDict
 from urllib.parse import parse_qs, urlsplit
 
@@ -51,6 +52,195 @@ class AuditFinding(TypedDict):
     line: int | None
 
 
+_REMEDIATION_ARTIFACT_MARKER = "\n\n### Artefacto corregido"
+
+
+def _remediation_artifact(attack_type: str) -> str:
+    """Devuelve un reemplazo concreto, sin secretos ni entrada interpolada."""
+    language = "python"
+    if attack_type == "SQL_INJECTION":
+        snippet = dedent(
+            """
+            # psycopg/DB-API: los valores nunca forman parte del texto SQL.
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT id, email FROM users WHERE email = %s AND is_active = %s",
+                    (email, True),
+                )
+                user = cursor.fetchone()
+            """
+        ).strip()
+    elif attack_type.startswith("JWT_") or attack_type in {
+        "MALFORMED_JWT",
+        "UNAUTHENTICATED_MUTATION",
+    }:
+        snippet = dedent(
+            """
+            import os
+            import uuid
+            from datetime import datetime, timedelta, timezone
+
+            import jwt
+
+            now = datetime.now(timezone.utc)
+            claims = {
+                "sub": str(user_id),
+                "iat": now,
+                "exp": now + timedelta(minutes=15),
+                "jti": str(uuid.uuid4()),
+            }
+            token = jwt.encode(claims, os.environ["JWT_SECRET"], algorithm="HS256")
+            verified = jwt.decode(
+                token,
+                os.environ["JWT_SECRET"],
+                algorithms=["HS256"],
+                options={"require": ["exp", "iat", "jti"]},
+            )
+            """
+        ).strip()
+    elif attack_type.startswith("SSRF") or attack_type in {
+        "MALFORMED_URL",
+        "INSECURE_HTTP_URL",
+        "URL_EMBEDDED_CREDENTIALS",
+    }:
+        snippet = dedent(
+            """
+            import ipaddress
+            import socket
+            from urllib.parse import urlsplit
+
+            def validated_public_https_url(raw_url: str) -> str:
+                parsed = urlsplit(raw_url)
+                if (
+                    parsed.scheme != "https"
+                    or not parsed.hostname
+                    or parsed.username is not None
+                    or parsed.password is not None
+                    or parsed.port not in (None, 443)
+                ):
+                    raise ValueError("Solo se permite HTTPS público en el puerto 443")
+                addresses = socket.getaddrinfo(
+                    parsed.hostname, 443, type=socket.SOCK_STREAM
+                )
+                if not addresses:
+                    raise ValueError("El destino no resolvió direcciones")
+                for address in addresses:
+                    ip = ipaddress.ip_address(address[4][0])
+                    if not ip.is_global:
+                        raise ValueError("Destino privado, loopback o metadata bloqueado")
+                # Al conectar: timeout=5.0 y follow_redirects=False.
+                return parsed.geturl()
+            """
+        ).strip()
+    elif attack_type == "XSS":
+        language = "tsx"
+        snippet = dedent(
+            """
+            type UserBannerProps = { displayName: string };
+
+            export function UserBanner({ displayName }: UserBannerProps) {
+              // React escapa el contenido; no usar innerHTML/dangerouslySetInnerHTML.
+              return <p aria-label="Usuario actual">{displayName}</p>;
+            }
+            """
+        ).strip()
+    elif attack_type == "HARD_CODED_SECRET":
+        snippet = dedent(
+            """
+            import os
+
+            # Inyectar el secreto desde el gestor del entorno; nunca guardarlo en Git.
+            api_key = os.environ["EXTERNAL_API_KEY"]
+            if len(api_key) < 32:
+                raise RuntimeError("EXTERNAL_API_KEY no cumple la longitud mínima")
+            """
+        ).strip()
+    elif attack_type == "COMMAND_INJECTION":
+        snippet = dedent(
+            """
+            import subprocess
+
+            # Argumentos fijos, sin shell ni concatenación de entrada externa.
+            completed = subprocess.run(
+                ["semgrep", "scan", "--config", "rules/iam_appsec_rules.yaml", "src/"],
+                check=True,
+                capture_output=True,
+                text=True,
+                shell=False,
+                timeout=30,
+            )
+            """
+        ).strip()
+    elif attack_type == "UNSAFE_DYNAMIC_EVALUATION":
+        snippet = dedent(
+            """
+            import json
+
+            def parse_json_input(raw_value: str) -> dict:
+                if len(raw_value) > 4096:
+                    raise ValueError("Entrada demasiado grande")
+                value = json.loads(raw_value)
+                if not isinstance(value, dict):
+                    raise ValueError("Se esperaba un objeto JSON")
+                return value
+            """
+        ).strip()
+    elif attack_type == "INSECURE_CORS":
+        snippet = dedent(
+            """
+            from fastapi.middleware.cors import CORSMiddleware
+
+            app.add_middleware(
+                CORSMiddleware,
+                allow_origins=["https://iam.example.com"],
+                allow_credentials=True,
+                allow_methods=["GET", "POST"],
+                allow_headers=["Authorization", "Content-Type"],
+            )
+            """
+        ).strip()
+    elif attack_type == "CSRF_DISABLED":
+        snippet = dedent(
+            """
+            from django.utils.decorators import method_decorator
+            from django.views import View
+            from django.views.decorators.csrf import csrf_protect
+
+            @method_decorator(csrf_protect, name="dispatch")
+            class SecureMutationView(View):
+                pass
+            """
+        ).strip()
+    elif attack_type == "REVERSE_SHELL":
+        snippet = dedent(
+            """
+            import logging
+
+            logger = logging.getLogger(__name__)
+
+            def report_health(service: str) -> None:
+                # Reemplazo defensivo: telemetría estructurada, sin sockets ni shell.
+                logger.info("healthcheck", extra={"service": service})
+            """
+        ).strip()
+    else:
+        snippet = dedent(
+            """
+            def required_text(value: object, field_name: str) -> str:
+                if not isinstance(value, str):
+                    raise ValueError(f"{field_name} debe ser texto")
+                cleaned = value.strip()
+                if not cleaned or len(cleaned) > 256:
+                    raise ValueError(f"{field_name} vacío o demasiado largo")
+                return cleaned
+            """
+        ).strip()
+    return (
+        f"{_REMEDIATION_ARTIFACT_MARKER} ({attack_type}):\n"
+        f"```{language}\n{snippet}\n```"
+    )
+
+
 def _finding(
     attack_type: str,
     severity: Severity,
@@ -62,9 +252,37 @@ def _finding(
         "attack_type": attack_type,
         "severity": severity,
         "message": message,
-        "remediation": remediation,
+        "remediation": remediation + _remediation_artifact(attack_type),
         "line": line,
     }
+
+
+def build_code_remediation(findings: list[AuditFinding]) -> str:
+    """Conserva todas las explicaciones y deduplica bloques de código idénticos."""
+    explanations: list[str] = []
+    artifacts: list[str] = []
+    artifact_bodies: set[str] = set()
+    for finding in findings:
+        explanation, separator, artifact = finding["remediation"].partition(
+            _REMEDIATION_ARTIFACT_MARKER
+        )
+        if explanation and explanation not in explanations:
+            explanations.append(explanation)
+        if not separator:
+            artifact = _remediation_artifact(finding["attack_type"])
+        else:
+            artifact = separator + artifact
+        artifact = artifact.lstrip("\n")
+        body = artifact[artifact.find("```") :] if "```" in artifact else artifact
+        if body not in artifact_bodies:
+            artifact_bodies.add(body)
+            artifacts.append(artifact)
+    return (
+        "### Explicación y solución\n- "
+        + "\n- ".join(explanations)
+        + "\n\n"
+        + "\n\n".join(artifacts)
+    )
 
 
 def _deduplicate(findings: list[AuditFinding]) -> list[AuditFinding]:
@@ -637,4 +855,4 @@ async def audit_code(
     return _deduplicate(findings)
 
 
-__all__ = ["AuditFinding", "audit_code"]
+__all__ = ["AuditFinding", "audit_code", "build_code_remediation"]

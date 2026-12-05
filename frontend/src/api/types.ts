@@ -50,10 +50,19 @@ export interface AuditCodePayload {
 
 export type CloudProvider = 'ALL' | 'AWS' | 'AZURE' | 'GCP'
 
-/** POST /audit-cloud */
+/**
+ * POST /audit-cloud — auditoría IAM multi-nube.
+ *
+ * Espeja el esquema `AuditCloudIn` del backend: `profile` es el
+ * identificador OPCIONAL (null si se deja vacío) del perfil/cuenta según
+ * el proveedor: named profile de AWS, cuenta/suscripción de Azure o
+ * proyecto de GCP. En modo `simulated` el backend audita sin credenciales
+ * reales del proveedor.
+ */
 export interface AuditCloudPayload {
   provider: CloudProvider
-  policy_json: string | null
+  profile: string | null
+  simulated: boolean
 }
 
 /**
@@ -123,6 +132,13 @@ export interface TelemetryIncident {
   source_ip: string
   alert_dispatched: boolean
   ai_diagnosis: string
+  /**
+   * Parche/remediación del incidente (SecurityFinding.remediation en el
+   * backend): código corregido, guía JWT o configuración cloud/Linux.
+   * Opcional: el radar lo muestra en los detalles del incidente con
+   * botón "Copiar parche".
+   */
+  remediation?: string | null
 }
 
 /** GET /telemetry — el radar consulta esto cada 3 segundos. */

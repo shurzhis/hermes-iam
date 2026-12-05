@@ -1,7 +1,8 @@
-import { useEffect, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
 import { hermesApi, toApiErrorMessage } from '../api/client'
 import type { TelemetryIncident } from '../api/types'
 import { severityClass } from '../utils/severity'
+import RemediationBlock from './RemediationBlock'
 
 /**
  * Panel derecho: radar de telemetría en vivo.
@@ -9,6 +10,10 @@ import { severityClass } from '../utils/severity'
  * Consulta GET /telemetry cada 3 segundos (skill react-purple-telemetry).
  * Limpieza en el useEffect: al desmontar (o al cambiar el token) se aborta
  * la petición en vuelo con AbortController y se cancela el intervalo.
+ *
+ * Cada incidente expande una fila de detalles con el diagnóstico IA
+ * completo y — cuando el backend la aporta — la remediación en un bloque
+ * monoespaciado con botón "Copiar parche" (navigator.clipboard.writeText).
  */
 
 interface RadarPanelProps {
@@ -35,6 +40,12 @@ export default function RadarPanel({ token }: RadarPanelProps) {
   const [incidents, setIncidents] = useState<TelemetryIncident[]>([])
   const [status, setStatus] = useState<RadarStatus>('connecting')
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  /** Incidente con la fila de detalles expandida (null = ninguno). */
+  const [expandedId, setExpandedId] = useState<number | null>(null)
+
+  function toggleIncident(id: number): void {
+    setExpandedId((current) => (current === id ? null : id))
+  }
 
   useEffect(() => {
     const controller = new AbortController()
@@ -109,23 +120,59 @@ export default function RadarPanel({ token }: RadarPanelProps) {
               </tr>
             </thead>
             <tbody>
-              {visibleIncidents.map((incident) => (
-                <tr key={incident.id}>
-                  <td className="mono">{incident.id}</td>
-                  <td className="mono">{formatTimestamp(incident.timestamp)}</td>
-                  <td>
-                    <span className={severityClass(incident.severity)}>
-                      {incident.severity}
-                    </span>
-                  </td>
-                  <td>{incident.attack_type ?? '—'}</td>
-                  <td className="mono">{incident.source_ip}</td>
-                  <td>
-                    {incident.alert_dispatched ? <span className="alert-sent">✓</span> : '—'}
-                  </td>
-                  <td className="incidents__diag">{incident.ai_diagnosis}</td>
-                </tr>
-              ))}
+              {visibleIncidents.map((incident) => {
+                const open = expandedId === incident.id
+                return (
+                  <Fragment key={incident.id}>
+                    <tr className={open ? 'incident incident--open' : 'incident'}>
+                      <td className="mono">
+                        <button
+                          type="button"
+                          className="incident__toggle"
+                          aria-expanded={open}
+                          aria-controls={`incident-detail-${incident.id}`}
+                          aria-label={`Detalles del incidente ${incident.id}`}
+                          onClick={() => toggleIncident(incident.id)}
+                        >
+                          {open ? '▾' : '▸'}
+                        </button>
+                        {incident.id}
+                      </td>
+                      <td className="mono">{formatTimestamp(incident.timestamp)}</td>
+                      <td>
+                        <span className={severityClass(incident.severity)}>
+                          {incident.severity}
+                        </span>
+                      </td>
+                      <td>{incident.attack_type ?? '—'}</td>
+                      <td className="mono">{incident.source_ip}</td>
+                      <td>
+                        {incident.alert_dispatched ? <span className="alert-sent">✓</span> : '—'}
+                      </td>
+                      <td className="incidents__diag">{incident.ai_diagnosis}</td>
+                    </tr>
+                    {open && (
+                      <tr className="incident-detail" id={`incident-detail-${incident.id}`}>
+                        <td colSpan={7}>
+                          <div className="incident-detail__body">
+                            <p className="incident-detail__label">
+                              Diagnóstico IA · incidente {incident.id}
+                            </p>
+                            <p className="incident-detail__diag">{incident.ai_diagnosis}</p>
+                            {typeof incident.remediation === 'string' &&
+                              incident.remediation.trim().length > 0 && (
+                                <>
+                                  <p className="incident-detail__label">Remediación</p>
+                                  <RemediationBlock remediation={incident.remediation} />
+                                </>
+                              )}
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                )
+              })}
             </tbody>
           </table>
         )}
