@@ -15,6 +15,7 @@ from langchain_openai import ChatOpenAI
 from pgvector.django import CosineDistance
 from pydantic import BaseModel, Field
 
+from hermes_engine.auditors.active_directory import audit_active_directory
 from hermes_engine.auditors.api_endpoint import audit_api_endpoint
 from hermes_engine.auditors.chat_copilot import (
     build_spoken_reply,
@@ -422,6 +423,16 @@ async def code_audit_node(state: IAMState) -> IAMState:
     })
 
 
+async def ad_audit_node(state: IAMState) -> IAMState:
+    """Evalúa Active Directory y delega persistencia/alertas al nodo común."""
+    result = await audit_active_directory(state["payload"])
+    return _with_spoken_reply({
+        "user": None,
+        "behavior_anomaly": False,
+        **result,
+    })
+
+
 async def api_audit_node(state: IAMState) -> IAMState:
     """Evalúa endpoints/backend y delega persistencia/alertas al nodo común."""
     result = await audit_api_endpoint(state["payload"])
@@ -566,6 +577,7 @@ async def persist_result_node(state: IAMState) -> IAMState:
 __all__ = [
     "BEHAVIOR_DISTANCE_THRESHOLD",
     "IAMState",
+    "ad_audit_node",
     "api_audit_node",
     "chat_copilot_node",
     "cloud_audit_node",

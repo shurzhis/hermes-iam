@@ -29,12 +29,12 @@ import LoginBar from './LoginBar'
  *    sin el router desplegado), la orden se enruta LOCALMENTE de forma
  *    determinista a los endpoints reales (src/chat/intent.ts).
  *  - Botones rápidos de sugerencia: auditar jwt / auditar aws / auditar
- *    azure / auditar gcp / auditar linux ssh (rellenan el compositor),
- *    auditar código backend (planta una orden lista para pegar código
- *    Python/Java/Go/JS), auditar api / endpoint (despliega el
- *    mini-selector ApiSelect: método HTTP + URL + bearer opcional →
- *    POST /audit-api o /chat) y disparar honeytoken (dispara el GET
- *    directo al señuelo con el canario).
+ *    azure / auditar gcp / auditar active directory / auditar linux ssh
+ *    (rellenan el compositor), auditar código backend (planta una orden
+ *    lista para pegar código Python/Java/Go/JS), auditar api / endpoint
+ *    (despliega el mini-selector ApiSelect: método HTTP + URL + bearer
+ *    opcional → POST /audit-api o /chat) y disparar honeytoken
+ *    (dispara el GET directo al señuelo con el canario).
  *  - Voz (useHermesVoice): TTS SIEMPRE activo que lee en voz alta el
  *    `spoken_reply` de cada respuesta o auditoría (speechSynthesis,
  *    español es-MX/es-ES, velocidad 1.05), con botón "silenciar voz" en
@@ -95,6 +95,11 @@ const SUGGESTIONS: readonly Suggestion[] = [
     id: 'gcp',
     label: 'auditar gcp',
     order: 'audita la postura IAM de mi proyecto Google Cloud (modo simulado)',
+  },
+  {
+    id: 'ad',
+    label: 'auditar active directory',
+    order: 'Auditar Active Directory corp.local (modo simulado)',
   },
   {
     id: 'ssh',

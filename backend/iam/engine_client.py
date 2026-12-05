@@ -66,6 +66,7 @@ EVENT_API_AUDIT = "API_AUDIT"
 EVENT_AWS_AUDIT = "AWS_AUDIT"
 EVENT_CLOUD_AUDIT = "CLOUD_AUDIT"
 EVENT_LINUX_AUDIT = "LINUX_AUDIT"
+EVENT_AD_AUDIT = "AD_AUDIT"
 
 # Evento del copiloto conversacional (POST /api/iam/chat, alias /chat). El
 # motor decide si lo soporta: si aún no está implementado responde con el
@@ -545,6 +546,7 @@ def build_user_embedding(payload: dict[str, Any]) -> list[float] | None:
 
 
 __all__ = [
+    "EVENT_AD_AUDIT",
     "EVENT_API_AUDIT",
     "EVENT_AWS_AUDIT",
     "EVENT_CHAT_COPILOT",

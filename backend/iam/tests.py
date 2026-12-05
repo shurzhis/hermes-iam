@@ -18,6 +18,9 @@ Cubierto:
   redacción de cabeceras/URL/body (jamás tokens en BD), motor API_AUDIT con
   URL+contexto, bloqueo de metadata de nube, sobrescritura saneada de la
   telemetría del motor y visibilidad en GET /telemetry.
+- POST /audit-ad (alias /api/iam/audit-ad): motor AD_AUDIT con la
+  contraseña solo en la copia efímera; ni contraseñas ni hashes NTLM/LM
+  (literales o asignaciones) llegan a telemetría, hallazgos o respuesta.
 - spoken_reply: todas las respuestas (chat, auditorías, señuelo 403) hablan
   con un fallback limpio determinista; la clave del motor gana si la aporta.
 - POST /voice/transcribe (alias /api/iam/voice/transcribe): Groq Whisper

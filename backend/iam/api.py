@@ -9,6 +9,9 @@ Montada en la raíz de ``core.urls``. Endpoints:
 - POST /audit-api           — sondeo real de endpoints HTTP (también
                               /api/iam/audit-api; evaluate_iam_event
                               "API_AUDIT").
+- POST /audit-ad            — auditoría de Active Directory (también
+                              /api/iam/audit-ad; evaluate_iam_event
+                              "AD_AUDIT"; sin contraseñas ni hashes en BD).
 - POST /api/iam/audit-code  — auditoría de código, JWT y URLs.
 - POST /api/iam/audit-cloud — auditoría de postura multi-nube.
 - POST /api/iam/audit-linux — auditoría de identidades Linux.
@@ -36,11 +39,12 @@ está disponible: el arranque del servidor nunca se bloquea.
 
 from ninja import NinjaAPI
 
+from iam.routers import audit_ad as audit_ad_router
 from iam.routers import audit_api as audit_api_router
-from iam.routers import auth as auth_router
 from iam.routers import audit_cloud as audit_cloud_router
 from iam.routers import audit_code as audit_code_router
 from iam.routers import audit_linux as audit_linux_router
+from iam.routers import auth as auth_router
 from iam.routers import chat as chat_router
 from iam.routers import honeypot as honeypot_router
 from iam.routers import telemetry as telemetry_router
@@ -57,7 +61,7 @@ api = NinjaAPI(
 )
 
 # Routers montados en la raíz: /login, /honeypot/admin-keys, /telemetry,
-# /audit-api (alias /api/iam/audit-api), /api/iam/audit-code,
+# /audit-api y /audit-ad (alias /api/iam/*), /api/iam/audit-code,
 # /api/iam/audit-linux, /api/iam/audit-cloud, el copiloto /api/iam/chat
 # (alias /chat), /voice/transcribe (alias /api/iam/voice/transcribe) y
 # /threat-intel/sync.
@@ -65,6 +69,7 @@ api.add_router("", auth_router.router)
 api.add_router("", honeypot_router.router)
 api.add_router("", telemetry_router.router)
 api.add_router("", audit_api_router.router)
+api.add_router("", audit_ad_router.router)
 api.add_router("", audit_code_router.router)
 api.add_router("", audit_linux_router.router)
 api.add_router("", audit_cloud_router.router)

@@ -29,6 +29,7 @@ EventFilter = Literal[
     "AWS_AUDIT",
     "CLOUD_AUDIT",
     "LINUX_AUDIT",
+    "AD_AUDIT",
 ]
 DecisionFilter = Literal["ALLOW", "REQUIRE_MFA", "BLOCK_AND_REVOKE"]
 

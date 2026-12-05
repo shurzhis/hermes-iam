@@ -175,6 +175,67 @@ class AuditApiOut(Schema):
     )
 
 
+class AuditAdIn(Schema):
+    """Cuerpo de POST /audit-ad (alias /api/iam/audit-ad).
+
+    Credenciales de bind LDAP contra el controlador de dominio. La
+    contraseña viaja SOLO a la evaluación (copia efímera): jamás se
+    persiste, y ni ella ni ningún hash NTLM/LM que el motor llegue a citar
+    se guardan en telemetría ni hallazgos.
+    """
+
+    host: str = Field(
+        ...,
+        min_length=1,
+        max_length=253,
+        description="Hostname o IP del controlador de dominio (DC).",
+    )
+    port: int = Field(
+        636,
+        ge=1,
+        le=65535,
+        description="Puerto LDAP: 636 (LDAPS, por defecto) o 389 (LDAP plano).",
+    )
+    username: str = Field(
+        ...,
+        min_length=1,
+        max_length=150,
+        description="Usuario de bind (p. ej. 'auditor@corp.local' o 'CORP\\\\auditor').",
+    )
+    password: SecretStr = Field(
+        ...,
+        min_length=1,
+        max_length=1024,
+        description="Contraseña del bind; nunca se persiste.",
+    )
+    simulated: bool = Field(
+        True,
+        description=(
+            "true (por defecto) audita el snapshot simulado del dominio sin "
+            "emitir tráfico; false intenta el bind real contra el DC."
+        ),
+    )
+
+
+class AuditAdOut(Schema):
+    """Resultado del contrato ``evaluate_iam_event`` para ``AD_AUDIT``."""
+
+    decision: str
+    risk_score: float
+    attack_detected: bool
+    attack_type: str | None = None
+    ai_diagnosis: str
+    remediation: str | None = None
+    alert_dispatched: bool
+    spoken_reply: str = Field(
+        ...,
+        description=(
+            "Respuesta hablada (TTS): la del motor si la aporta o un "
+            "fallback limpio determinista construido aquí."
+        ),
+    )
+
+
 class AuditLinuxIn(Schema):
     """Credenciales y alcance de POST /api/iam/audit-linux."""
 
@@ -337,6 +398,8 @@ class ThreatIntelSyncOut(Schema):
 
 
 __all__ = [
+    "AuditAdIn",
+    "AuditAdOut",
     "AuditApiIn",
     "AuditApiOut",
     "AuditCloudIn",

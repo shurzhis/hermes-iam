@@ -9,8 +9,8 @@ persistir telemetría y hallazgos sin ambigüedad:
                              embedding de comportamiento (pgvector, 8 dims).
 - ``TelemetryLog``         : un registro por cada evento evaluado por el motor
                              (LOGIN / HONEYPOT / CODE_AUDIT / API_AUDIT /
-                             AWS_AUDIT / CLOUD_AUDIT / LINUX_AUDIT) con la
-                             decisión resultante.
+                             AWS_AUDIT / CLOUD_AUDIT / LINUX_AUDIT /
+                             AD_AUDIT) con la decisión resultante.
 - ``SecurityFinding``     : hallazgo de seguridad creado cuando el motor detecta
                              un ataque o una anomalía relevante.
 - ``OwaspKnowledgeChunk`` : fragmento de conocimiento de seguridad (OWASP
@@ -87,6 +87,7 @@ class TelemetryLog(models.Model):
         AWS_AUDIT = 'AWS_AUDIT', 'AWS audit'
         CLOUD_AUDIT = 'CLOUD_AUDIT', 'Multi-cloud audit'
         LINUX_AUDIT = 'LINUX_AUDIT', 'Linux audit'
+        AD_AUDIT = 'AD_AUDIT', 'Active Directory audit'
 
     class Decision(models.TextChoices):
         """Decisiones de retorno del contrato ``evaluate_iam_event``."""
