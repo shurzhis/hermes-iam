@@ -12,8 +12,11 @@ Cubierto:
   contraseña errónea -> 401 con REQUIRE_MFA; cuenta desactivada -> 403.
 - GET /honeypot/admin-keys: 403 + telemetría + hallazgo (con y sin canario).
 - GET /telemetry: 401 sin token, 401 con token inválido, 200 con datos.
+- POST /api/iam/audit-linux: evaluación, telemetría/hallazgo y redacción de clave.
 - CORS: preflight para http://localhost:5173 (rama sync y async del middleware).
 """
+
+from unittest.mock import AsyncMock, patch
 
 from django.test import AsyncClient, Client, TestCase
 
@@ -249,6 +252,65 @@ class TelemetryEndpointTests(ForceFallbackMixin, TestCase):
             headers={"Authorization": f"Bearer {token}"},
         )
         self.assertEqual(response.json()["count"], 0)
+
+
+class LinuxAuditEndpointTests(TestCase):
+    @patch("iam.routers.audit_linux.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_audit_linux_persists_without_password(self, evaluate_mock):
+        secret = "Sup3rSecret!DoNotStore"
+        evaluate_mock.return_value = {
+            "decision": "BLOCK_AND_REVOKE",
+            "risk_score": 95.0,
+            "attack_detected": True,
+            "attack_type": "LINUX_WEAK_CREDENTIALS",
+            "ai_diagnosis": f"La clave {secret} es insegura.",
+            "remediation": f"Rotar {secret} y exigir una clave robusta.",
+            "alert_dispatched": True,
+        }
+        request_data = {
+            "host": "10.0.0.15",
+            "port": 2222,
+            "username": "auditor",
+            "password": secret,
+            "simulated": True,
+        }
+
+        response = await AsyncClient().post(
+            "/api/iam/audit-linux",
+            request_data,
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["decision"], "BLOCK_AND_REVOKE")
+        self.assertNotIn(secret, str(body))
+        self.assertIn("[REDACTED]", body["ai_diagnosis"])
+
+        evaluate_mock.assert_awaited_once()
+        event_type, engine_payload = evaluate_mock.await_args.args
+        self.assertEqual(event_type, "LINUX_AUDIT")
+        self.assertEqual(engine_payload["password"], secret)
+        self.assertEqual(engine_payload["simulated"], True)
+        self.assertEqual(
+            evaluate_mock.await_args.kwargs, {"persist_fallback": False}
+        )
+
+        telemetry = await TelemetryLog.objects.aget(event_type="LINUX_AUDIT")
+        self.assertEqual(telemetry.decision, "BLOCK_AND_REVOKE")
+        self.assertEqual(telemetry.payload["host"], "10.0.0.15")
+        self.assertEqual(telemetry.payload["port"], 2222)
+        self.assertEqual(telemetry.payload["username"], "auditor")
+        self.assertEqual(telemetry.payload["simulated"], True)
+        self.assertNotIn("password", telemetry.payload)
+        self.assertNotIn(secret, str(telemetry.payload))
+
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(finding.severity, SecurityFinding.Severity.CRITICAL)
+        self.assertTrue(finding.alert_dispatched)
+        self.assertNotIn(secret, finding.ai_diagnosis)
+        self.assertNotIn(secret, finding.remediation)
+        self.assertIn("[REDACTED]", finding.ai_diagnosis)
 
 
 class CorsMiddlewareTests(TestCase):

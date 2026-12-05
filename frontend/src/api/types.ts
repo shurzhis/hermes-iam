@@ -56,6 +56,23 @@ export interface AuditCloudPayload {
   policy_json: string | null
 }
 
+/**
+ * POST /audit-linux — credenciales SSH del host objetivo.
+ *
+ * Regla de la skill react-purple-telemetry: `password` vive EXCLUSIVAMENTE
+ * en `useState` durante la vida del formulario (nunca localStorage ni
+ * sessionStorage) y el componente lo limpia tras cada envío.
+ */
+export interface AuditLinuxPayload {
+  host: string
+  /** Puerto SSH; 22 por defecto en el formulario. */
+  port: number
+  username: string
+  password: string
+  /** Modo simulado: el backend audita sin abrir una conexión SSH real. */
+  simulated: boolean
+}
+
 /* ---------- Hallazgos (forma consumida por backend/hermes_cli.py) ---------- */
 
 export interface AuditFinding {

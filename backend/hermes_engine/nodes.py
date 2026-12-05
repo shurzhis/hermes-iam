@@ -1,4 +1,4 @@
-"""Nodos LangGraph para LOGIN, HONEYPOT y CODE_AUDIT de Hermes-IAM."""
+"""Nodos LangGraph para LOGIN, HONEYPOT, CODE_AUDIT y LINUX_AUDIT."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from pgvector.django import CosineDistance
 from pydantic import BaseModel, Field
 
 from hermes_engine.auditors.code_jwt import audit_code
+from hermes_engine.auditors.linux_ssh import audit_linux
 from hermes_engine.behavior import build_behavior_vector
 from hermes_engine.mcp_tools.notifier import notify_developers_attack
 from iam.models import SecurityFinding, TelemetryLog, User
@@ -56,7 +57,15 @@ class LLMAssessment(BaseModel):
 
 
 def _safe_payload(value: Any, key: str = "") -> Any:
-    sensitive_markers = ("password", "secret", "token", "authorization", "api_key")
+    sensitive_markers = (
+        "password",
+        "passphrase",
+        "secret",
+        "token",
+        "authorization",
+        "api_key",
+        "private_key",
+    )
     if any(marker in key.lower() for marker in sensitive_markers):
         return "[REDACTED]"
     if isinstance(value, Mapping):
@@ -372,6 +381,16 @@ async def code_audit_node(state: IAMState) -> IAMState:
     }
 
 
+async def linux_audit_node(state: IAMState) -> IAMState:
+    """Evalúa Linux y delega persistencia/alertas al nodo común."""
+    result = await audit_linux(state["payload"])
+    return {
+        "user": None,
+        "behavior_anomaly": False,
+        **result,
+    }
+
+
 def _severity(risk_score: float) -> str:
     if risk_score >= 90.0:
         return SecurityFinding.Severity.CRITICAL
@@ -461,6 +480,7 @@ __all__ = [
     "code_audit_node",
     "fast_login_node",
     "honeypot_context_node",
+    "linux_audit_node",
     "llm_analysis_node",
     "login_context_node",
     "persist_result_node",

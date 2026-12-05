@@ -13,6 +13,7 @@
 import type {
   AuditCloudPayload,
   AuditCodePayload,
+  AuditLinuxPayload,
   AuditResponse,
   HoneypotKeysResponse,
   LoginPayload,
@@ -120,9 +121,16 @@ export const hermesApi = {
     return request('POST', '/audit-cloud', payload, options)
   },
 
-  /** POST /audit-linux — postura de identidades del host Linux. */
-  auditLinux(options: RequestOptions = {}): Promise<AuditResponse> {
-    return request('POST', '/audit-linux', {}, options)
+  /**
+   * POST /audit-linux — postura de identidades de un host Linux vía SSH.
+   * La credencial viaja solo en el cuerpo de esta petición; el JWT actual
+   * se envía como `Authorization: Bearer …`.
+   */
+  auditLinux(
+    payload: AuditLinuxPayload,
+    options: RequestOptions = {},
+  ): Promise<AuditResponse> {
+    return request('POST', '/audit-linux', payload, options)
   },
 
   /** GET /telemetry — incidentes para el radar (polling cada 3 s). */

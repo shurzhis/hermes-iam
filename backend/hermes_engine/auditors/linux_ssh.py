@@ -1,0 +1,826 @@
+"""Auditoría Linux de solo lectura por SSH y simulación determinista."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import tempfile
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+try:  # Dependencia opcional: el backend también puede usar OpenSSH del sistema.
+    import paramiko
+except ImportError:  # pragma: no cover - depende del entorno de despliegue.
+    paramiko = None  # type: ignore[assignment]
+
+logger = logging.getLogger(__name__)
+
+SSH_TIMEOUT_SECONDS = 5.0
+Decision = Literal["ALLOW", "REQUIRE_MFA", "BLOCK_AND_REVOKE"]
+
+# Comandos fijos: ningún fragmento procede del payload o de un LLM.
+READONLY_SSH_COMMANDS: dict[str, str] = {
+    "sshd_config": (
+        'grep -E "PermitRootLogin|PasswordAuthentication" /etc/ssh/sshd_config'
+    ),
+    "shadow_mode": 'stat -c "%a" /etc/shadow',
+    "listeners": "ss -tulpn",
+    "suid_binaries": "find / -perm -4000 2>/dev/null | head -n 15",
+}
+
+_SIMULATED_OUTPUTS: dict[str, str] = {
+    "sshd_config": (
+        "# Snapshot de laboratorio: prod-web-02.corp.local\n"
+        "PermitRootLogin yes\n"
+        "PasswordAuthentication yes"
+    ),
+    "shadow_mode": "644",
+    "listeners": (
+        'tcp LISTEN 0 128 0.0.0.0:22 0.0.0.0:* users:(("sshd",pid=1021,fd=3))\n'
+        'tcp LISTEN 0 32 0.0.0.0:23 0.0.0.0:* users:(("inetd",pid=875,fd=4))\n'
+        'tcp LISTEN 0 128 127.0.0.1:5432 0.0.0.0:* users:(("postgres",pid=1100,fd=7))'
+    ),
+    "suid_binaries": (
+        "/usr/bin/sudo\n"
+        "/usr/bin/passwd\n"
+        "/usr/local/bin/find\n"
+        "/opt/legacy/bin/python3"
+    ),
+}
+
+_OUTPUT_ALIASES: dict[str, tuple[str, ...]] = {
+    "sshd_config": ("sshd_config", "ssh_config", "sshd"),
+    "shadow_mode": ("shadow_mode", "shadow_permissions", "shadow_perms"),
+    "listeners": ("listeners", "ss", "network_listeners"),
+    "suid_binaries": ("suid_binaries", "suid_files", "suid"),
+}
+
+_ACCEPTED_EXIT_CODES: dict[str, set[int]] = {
+    "sshd_config": {0, 1},  # grep devuelve 1 cuando no hay coincidencias.
+    "shadow_mode": {0},
+    "listeners": {0},
+    "suid_binaries": {0},
+}
+
+_RISKY_LISTENING_PORTS: dict[int, str] = {
+    21: "FTP",
+    23: "Telnet",
+    69: "TFTP",
+    111: "RPC portmapper",
+    513: "rlogin",
+    514: "rsh",
+    873: "rsync sin autenticación potencial",
+    2049: "NFS",
+    3389: "RDP",
+    5900: "VNC",
+    6379: "Redis",
+    27017: "MongoDB",
+}
+
+_DANGEROUS_SUID_NAMES = {
+    "awk",
+    "bash",
+    "busybox",
+    "chmod",
+    "cp",
+    "dash",
+    "env",
+    "find",
+    "gdb",
+    "less",
+    "more",
+    "mv",
+    "nano",
+    "nc",
+    "ncat",
+    "node",
+    "perl",
+    "php",
+    "python",
+    "python2",
+    "python3",
+    "ruby",
+    "sed",
+    "sh",
+    "socat",
+    "tar",
+    "vim",
+    "vi",
+    "zip",
+    "zsh",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class _Credentials:
+    host: str
+    port: int
+    username: str
+    password: str
+    key_filename: str
+    passphrase: str
+    known_hosts: str
+
+
+@dataclass(frozen=True, slots=True)
+class _Snapshot:
+    outputs: dict[str, str]
+    target: str
+    simulated: bool
+    errors: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class _Finding:
+    attack_type: str
+    weight: float
+    message: str
+    remediation: str
+
+
+class _AuditUnavailable(RuntimeError):
+    """La auditoría real no pudo obtener telemetría suficiente."""
+
+
+def _contract_result(
+    *,
+    decision: Decision,
+    risk_score: float,
+    attack_detected: bool,
+    attack_type: str | None,
+    ai_diagnosis: str,
+    remediation: str | None,
+) -> dict[str, Any]:
+    """Construye exactamente las siete llaves del contrato público."""
+    return {
+        "decision": decision,
+        "risk_score": float(risk_score),
+        "attack_detected": attack_detected,
+        "attack_type": attack_type,
+        "ai_diagnosis": ai_diagnosis,
+        "remediation": remediation,
+        "alert_dispatched": False,
+    }
+
+
+def _unavailable_result(message: str, remediation: str) -> dict[str, Any]:
+    return _contract_result(
+        decision="REQUIRE_MFA",
+        risk_score=50.0,
+        attack_detected=False,
+        attack_type=None,
+        ai_diagnosis=message,
+        remediation=remediation,
+    )
+
+
+def _clean_error(error: BaseException | str) -> str:
+    text = " ".join(str(error).splitlines()).strip()
+    return (text or "error sin detalle")[:300]
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _text(value: Any) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple)):
+        return "\n".join(str(item) for item in value)
+    return str(value)
+
+
+def _simulated_snapshot(payload: Mapping[str, Any]) -> _Snapshot:
+    explicit_snapshot = payload.get("snapshot")
+    if isinstance(explicit_snapshot, Mapping):
+        source: Mapping[str, Any] = explicit_snapshot
+    elif "commands" in payload or any(
+        alias in payload
+        for aliases in _OUTPUT_ALIASES.values()
+        for alias in aliases
+    ):
+        source = payload
+    else:
+        source = _SIMULATED_OUTPUTS
+
+    raw_commands = source.get("commands")
+    commands = raw_commands if isinstance(raw_commands, Mapping) else {}
+    outputs: dict[str, str] = {}
+    for label, aliases in _OUTPUT_ALIASES.items():
+        value: Any = None
+        for alias in aliases:
+            if alias in source:
+                value = source[alias]
+                break
+        if value is None:
+            value = commands.get(label, commands.get(READONLY_SSH_COMMANDS[label], ""))
+        outputs[label] = _text(value)
+
+    target = str(
+        source.get("hostname")
+        or source.get("target")
+        or payload.get("hostname")
+        or payload.get("host")
+        or "prod-web-02.corp.local (simulado)"
+    ).strip()
+    return _Snapshot(outputs=outputs, target=target, simulated=True)
+
+
+def _nested_value(payload: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
+    for key in keys:
+        value = payload.get(key)
+        if value is not None and value != "":
+            return value
+    for section_name in ("ssh", "credentials"):
+        section = payload.get(section_name)
+        if isinstance(section, Mapping):
+            for key in keys:
+                value = section.get(key)
+                if value is not None and value != "":
+                    return value
+    return None
+
+
+def _credentials(payload: Mapping[str, Any]) -> _Credentials:
+    host = str(
+        _nested_value(payload, ("host", "ssh_host", "hostname"))
+        or os.getenv("LINUX_AUDIT_HOST", "")
+    ).strip()
+    username = str(
+        _nested_value(payload, ("username", "ssh_username"))
+        or os.getenv("LINUX_AUDIT_USERNAME", "")
+    ).strip()
+    raw_password = _nested_value(payload, ("password", "ssh_password"))
+    password = str(
+        raw_password
+        if raw_password is not None
+        else os.getenv("LINUX_AUDIT_PASSWORD", "")
+    )
+    key_filename = str(
+        _nested_value(
+            payload,
+            ("key_filename", "key_path", "ssh_key_path", "private_key_path"),
+        )
+        or os.getenv("LINUX_AUDIT_KEY_PATH", "")
+    ).strip()
+    raw_passphrase = _nested_value(payload, ("passphrase", "key_passphrase"))
+    passphrase = str(
+        raw_passphrase
+        if raw_passphrase is not None
+        else os.getenv("LINUX_AUDIT_KEY_PASSPHRASE", "")
+    )
+    known_hosts = str(
+        _nested_value(payload, ("known_hosts", "known_hosts_path"))
+        or os.getenv("LINUX_AUDIT_KNOWN_HOSTS", "")
+    ).strip()
+    raw_port = (
+        _nested_value(payload, ("port", "ssh_port"))
+        or os.getenv("LINUX_AUDIT_PORT", "22")
+    )
+
+    try:
+        port = int(raw_port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("El puerto SSH debe ser un entero entre 1 y 65535.") from exc
+    if not 1 <= port <= 65535:
+        raise ValueError("El puerto SSH debe estar entre 1 y 65535.")
+    if not host or not username:
+        raise ValueError(
+            "LINUX_AUDIT real requiere host y username, además de password o llave."
+        )
+    if not password and not key_filename:
+        raise ValueError(
+            "LINUX_AUDIT real requiere password o key_filename/key_path; "
+            "también puede usar simulated=true."
+        )
+    if any(character in host for character in "\x00\r\n") or host.startswith("-"):
+        raise ValueError("El host SSH contiene caracteres no válidos.")
+    if any(character in username for character in "\x00\r\n") or username.startswith("-"):
+        raise ValueError("El usuario SSH contiene caracteres no válidos.")
+
+    return _Credentials(
+        host=host,
+        port=port,
+        username=username,
+        password=password,
+        key_filename=key_filename,
+        passphrase=passphrase,
+        known_hosts=known_hosts,
+    )
+
+
+def _connect_paramiko(credentials: _Credentials) -> Any:
+    if paramiko is None:  # Protege también llamadas directas en pruebas.
+        raise _AuditUnavailable("Paramiko no está disponible.")
+
+    client = paramiko.SSHClient()
+    try:
+        if credentials.known_hosts:
+            client.load_host_keys(
+                str(Path(credentials.known_hosts).expanduser().resolve())
+            )
+        else:
+            client.load_system_host_keys()
+        # Nunca se acepta automáticamente una huella desconocida (prevención MITM).
+        client.set_missing_host_key_policy(paramiko.RejectPolicy())
+        connect_kwargs: dict[str, Any] = {
+            "hostname": credentials.host,
+            "port": credentials.port,
+            "username": credentials.username,
+            "timeout": SSH_TIMEOUT_SECONDS,
+            "banner_timeout": SSH_TIMEOUT_SECONDS,
+            "auth_timeout": SSH_TIMEOUT_SECONDS,
+            "allow_agent": False,
+            "look_for_keys": False,
+        }
+        if credentials.key_filename:
+            connect_kwargs["key_filename"] = str(
+                Path(credentials.key_filename).expanduser()
+            )
+        if credentials.password:
+            connect_kwargs["password"] = credentials.password
+        if credentials.passphrase:
+            connect_kwargs["passphrase"] = credentials.passphrase
+        client.connect(**connect_kwargs)
+        return client
+    except Exception:
+        client.close()
+        raise
+
+
+def _exec_paramiko(client: Any, command: str) -> tuple[int, str, str]:
+    _, stdout, stderr = client.exec_command(command, timeout=SSH_TIMEOUT_SECONDS)
+    output = stdout.read().decode("utf-8", errors="replace")
+    error = stderr.read().decode("utf-8", errors="replace")
+    exit_code = int(stdout.channel.recv_exit_status())
+    return exit_code, output, error
+
+
+async def _collect_paramiko(credentials: _Credentials) -> _Snapshot:
+    target = f"{credentials.host}:{credentials.port}"
+    try:
+        client = await asyncio.wait_for(
+            asyncio.to_thread(_connect_paramiko, credentials),
+            timeout=SSH_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        raise _AuditUnavailable(
+            f"La conexión SSH con {target} superó el timeout de 5 segundos."
+        ) from exc
+    except Exception as exc:
+        raise _AuditUnavailable(
+            f"No se pudo conectar por SSH con {target}: {_clean_error(exc)}"
+        ) from exc
+
+    outputs: dict[str, str] = {}
+    errors: list[str] = []
+    try:
+        for label, command in READONLY_SSH_COMMANDS.items():
+            try:
+                exit_code, output, error = await asyncio.wait_for(
+                    asyncio.to_thread(_exec_paramiko, client, command),
+                    timeout=SSH_TIMEOUT_SECONDS,
+                )
+            except TimeoutError:
+                errors.append(f"{label}: comando excedió el timeout de 5 segundos")
+                break
+            except Exception as exc:
+                errors.append(f"{label}: {_clean_error(exc)}")
+                break
+            outputs[label] = output
+            if exit_code not in _ACCEPTED_EXIT_CODES[label]:
+                detail = _clean_error(error or f"exit_code={exit_code}")
+                errors.append(f"{label}: {detail}")
+    finally:
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(client.close),
+                timeout=SSH_TIMEOUT_SECONDS,
+            )
+        except Exception:
+            logger.warning("No se pudo cerrar limpiamente la sesión SSH de %s", target)
+
+    return _Snapshot(
+        outputs=outputs,
+        target=target,
+        simulated=False,
+        errors=tuple(errors),
+    )
+
+
+def _openssh_arguments(
+    credentials: _Credentials,
+    command: str,
+    *,
+    askpass_enabled: bool,
+) -> list[str]:
+    uses_password = bool(credentials.password)
+    if credentials.key_filename and uses_password:
+        preferred = "publickey,password,keyboard-interactive"
+    elif uses_password:
+        preferred = "password,keyboard-interactive"
+    else:
+        preferred = "publickey"
+
+    arguments = [
+        "ssh",
+        "-F",
+        os.devnull,
+        "-T",
+        "-n",
+        "-o",
+        f"BatchMode={'no' if askpass_enabled else 'yes'}",
+        "-o",
+        "ConnectionAttempts=1",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "UpdateHostKeys=no",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        f"PreferredAuthentications={preferred}",
+        "-o",
+        f"PasswordAuthentication={'yes' if uses_password else 'no'}",
+        "-o",
+        f"KbdInteractiveAuthentication={'yes' if uses_password else 'no'}",
+        "-o",
+        f"NumberOfPasswordPrompts={'1' if uses_password else '0'}",
+        "-o",
+        f"PubkeyAuthentication={'yes' if credentials.key_filename else 'no'}",
+        "-p",
+        str(credentials.port),
+        "-l",
+        credentials.username,
+    ]
+    if credentials.key_filename:
+        arguments.extend(("-i", str(Path(credentials.key_filename).expanduser())))
+    if credentials.known_hosts:
+        arguments.extend(
+            (
+                "-o",
+                f"UserKnownHostsFile={Path(credentials.known_hosts).expanduser()}",
+            )
+        )
+    arguments.extend(("--", credentials.host, command))
+    return arguments
+
+
+def _create_askpass_helper(directory: str) -> str:
+    """Crea un helper sin secretos en disco; el secreto viaja solo en el entorno."""
+    helper = Path(directory) / "askpass.sh"
+    helper.write_text(
+        "#!/bin/sh\nprintf '%s\\n' \"$HERMES_SSH_ASKPASS_SECRET\"\n",
+        encoding="utf-8",
+    )
+    helper.chmod(0o700)
+    return str(helper)
+
+
+async def _collect_openssh_commands(
+    credentials: _Credentials,
+    askpass_helper: str,
+) -> _Snapshot:
+    target = f"{credentials.host}:{credentials.port}"
+    outputs: dict[str, str] = {}
+    errors: list[str] = []
+    environment: dict[str, str] | None = None
+    if askpass_helper:
+        environment = dict(os.environ)
+        environment["SSH_ASKPASS"] = askpass_helper
+        environment["SSH_ASKPASS_REQUIRE"] = "force"
+        environment["DISPLAY"] = environment.get("DISPLAY") or "hermes-iam:0"
+        environment["HERMES_SSH_ASKPASS_SECRET"] = (
+            credentials.password or credentials.passphrase
+        )
+
+    for label, command in READONLY_SSH_COMMANDS.items():
+        try:
+            process = await asyncio.create_subprocess_exec(
+                *_openssh_arguments(
+                    credentials,
+                    command,
+                    askpass_enabled=bool(askpass_helper),
+                ),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=environment,
+            )
+        except FileNotFoundError as exc:
+            raise _AuditUnavailable(
+                "No hay Paramiko ni un cliente OpenSSH disponible para la auditoría."
+            ) from exc
+        except OSError as exc:
+            raise _AuditUnavailable(
+                f"No se pudo iniciar OpenSSH para {target}: {_clean_error(exc)}"
+            ) from exc
+
+        timed_out = False
+        try:
+            raw_output, raw_error = await asyncio.wait_for(
+                process.communicate(),
+                timeout=SSH_TIMEOUT_SECONDS,
+            )
+        except TimeoutError:
+            timed_out = True
+            process.kill()
+            raw_output, raw_error = await process.communicate()
+
+        output = raw_output.decode("utf-8", errors="replace")
+        error = raw_error.decode("utf-8", errors="replace")
+        outputs[label] = output
+        if timed_out:
+            errors.append(f"{label}: conexión/comando excedió el timeout de 5 segundos")
+            break
+        if process.returncode not in _ACCEPTED_EXIT_CODES[label]:
+            detail = _clean_error(error or f"exit_code={process.returncode}")
+            errors.append(f"{label}: {detail}")
+            # Un fallo de autenticación o de red se repetiría en cada comando.
+            if process.returncode == 255:
+                break
+
+    return _Snapshot(
+        outputs=outputs,
+        target=target,
+        simulated=False,
+        errors=tuple(errors),
+    )
+
+
+async def _collect_openssh(credentials: _Credentials) -> _Snapshot:
+    """Fallback OpenSSH con askpass temporal y verificación estricta de huellas."""
+    if not credentials.password and not credentials.passphrase:
+        return await _collect_openssh_commands(credentials, "")
+    with tempfile.TemporaryDirectory(prefix="hermes-ssh-askpass-") as temp_dir:
+        return await _collect_openssh_commands(
+            credentials,
+            _create_askpass_helper(temp_dir),
+        )
+
+
+def _effective_sshd_directives(raw_config: str) -> dict[str, str]:
+    effective: dict[str, str] = {}
+    for raw_line in raw_config.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split(None, 2)
+        if len(parts) < 2:
+            continue
+        directive = parts[0].lower()
+        if directive not in {"permitrootlogin", "passwordauthentication"}:
+            continue
+        # OpenSSH usa el primer valor obtenido para estas directivas.
+        if directive not in effective:
+            effective[directive] = parts[1].strip().strip("\"'").lower()
+    return effective
+
+
+def _sshd_findings(raw_config: str) -> list[_Finding]:
+    directives = _effective_sshd_directives(raw_config)
+    findings: list[_Finding] = []
+
+    root_login = directives.get("permitrootlogin")
+    if root_login is None:
+        findings.append(
+            _Finding(
+                "SSH_ROOT_LOGIN_UNVERIFIED",
+                35.0,
+                "No se encontró una directiva activa PermitRootLogin en sshd_config.",
+                "Configurar explícitamente PermitRootLogin no y revisar los Includes de sshd.",
+            )
+        )
+    elif root_login != "no":
+        enabled = root_login == "yes"
+        findings.append(
+            _Finding(
+                "SSH_ROOT_LOGIN_ENABLED" if enabled else "SSH_ROOT_LOGIN_WEAK",
+                45.0 if enabled else 35.0,
+                f"PermitRootLogin está configurado como {root_login!r} en lugar de 'no'.",
+                "Configurar PermitRootLogin no y administrar el host con una cuenta sin privilegios y sudo.",
+            )
+        )
+
+    password_auth = directives.get("passwordauthentication")
+    if password_auth is None:
+        findings.append(
+            _Finding(
+                "SSH_PASSWORD_AUTH_UNVERIFIED",
+                35.0,
+                "No se encontró una directiva activa PasswordAuthentication; su valor efectivo no está confirmado.",
+                "Configurar PasswordAuthentication no y autenticar SSH únicamente con llaves o certificados.",
+            )
+        )
+    elif password_auth != "no":
+        findings.append(
+            _Finding(
+                "SSH_PASSWORD_AUTH_ENABLED",
+                35.0,
+                f"PasswordAuthentication está configurado como {password_auth!r}.",
+                "Desactivar PasswordAuthentication, rotar credenciales expuestas y exigir llaves SSH.",
+            )
+        )
+    return findings
+
+
+def _shadow_findings(raw_mode: str) -> list[_Finding]:
+    match = re.search(r"(?m)^\s*([0-7]{1,4})\s*$", raw_mode)
+    if match is None:
+        return [
+            _Finding(
+                "SHADOW_PERMISSIONS_UNVERIFIED",
+                35.0,
+                "No se obtuvo un modo octal válido para /etc/shadow.",
+                "Verificar manualmente que /etc/shadow tenga modo 0640 o más restrictivo.",
+            )
+        ]
+
+    mode = int(match.group(1), 8)
+    # Se permite lectura de grupo (0640), pero no escritura/ejecución de grupo,
+    # ningún permiso para otros ni bits especiales.
+    if mode & 0o7037:
+        return [
+            _Finding(
+                "SHADOW_PERMISSIONS_TOO_OPEN",
+                45.0,
+                f"/etc/shadow tiene permisos excesivos ({match.group(1)}).",
+                "Restringir /etc/shadow a root con modo 0640 o 0600 y revisar accesos previos.",
+            )
+        ]
+    return []
+
+
+def _listener_findings(raw_listeners: str) -> list[_Finding]:
+    findings: list[_Finding] = []
+    seen_ports: set[int] = set()
+    wildcard = re.compile(r"(?:0\.0\.0\.0|\*|\[::\]|::):(?P<port>\d+)")
+    process_pattern = re.compile(r'users:\(\("([^"]+)"')
+
+    for line in raw_listeners.splitlines():
+        for match in wildcard.finditer(line):
+            port = int(match.group("port"))
+            service = _RISKY_LISTENING_PORTS.get(port)
+            if service is None or port in seen_ports:
+                continue
+            seen_ports.add(port)
+            process_match = process_pattern.search(line)
+            process_name = process_match.group(1) if process_match else "proceso desconocido"
+            findings.append(
+                _Finding(
+                    "INSECURE_NETWORK_SERVICE_EXPOSED",
+                    40.0,
+                    f"{service} escucha en todas las interfaces (puerto {port}, {process_name}).",
+                    f"Deshabilitar el servicio del puerto {port} o limitarlo por interfaz y firewall tras validar su necesidad.",
+                )
+            )
+    return findings
+
+
+def _suid_findings(raw_suid: str) -> list[_Finding]:
+    findings: list[_Finding] = []
+    seen_paths: set[str] = set()
+    for raw_line in raw_suid.splitlines():
+        path = raw_line.strip()
+        if not path or path in seen_paths:
+            continue
+        seen_paths.add(path)
+        binary_name = Path(path).name.lower()
+        volatile_path = path.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/home/"))
+        if binary_name not in _DANGEROUS_SUID_NAMES and not volatile_path:
+            continue
+        findings.append(
+            _Finding(
+                "DANGEROUS_SUID_BINARY",
+                40.0,
+                f"Binario SUID con potencial de escalada de privilegios: {path}.",
+                f"Retirar el bit SUID de {path} si no está estrictamente justificado y verificar su integridad.",
+            )
+        )
+    return findings
+
+
+def _evaluate_snapshot(snapshot: _Snapshot) -> dict[str, Any]:
+    parsers = (
+        ("sshd_config", _sshd_findings),
+        ("shadow_mode", _shadow_findings),
+        ("listeners", _listener_findings),
+        ("suid_binaries", _suid_findings),
+    )
+    findings: list[_Finding] = []
+    for label, parser in parsers:
+        if label not in snapshot.outputs:
+            continue
+        raw_output = snapshot.outputs[label]
+        # Una salida vacía de un comando fallido no es evidencia de una
+        # configuración insegura: se reporta como auditoría incompleta.
+        if snapshot.errors and not raw_output.strip():
+            continue
+        findings.extend(parser(raw_output))
+    findings.sort(key=lambda finding: finding.weight, reverse=True)
+
+    mode = "simulada" if snapshot.simulated else "SSH de solo lectura"
+    if not findings:
+        if snapshot.errors:
+            details = "; ".join(snapshot.errors[:4])
+            return _unavailable_result(
+                f"Auditoría {mode} de {snapshot.target} incompleta: {details}.",
+                "Revisar conectividad, autenticación, huella known_hosts y permisos de solo lectura antes de repetir la auditoría.",
+            )
+        return _contract_result(
+            decision="ALLOW",
+            risk_score=0.0,
+            attack_detected=False,
+            attack_type=None,
+            ai_diagnosis=(
+                f"Auditoría {mode} de {snapshot.target} sin hallazgos en SSH, "
+                "/etc/shadow, servicios expuestos o binarios SUID revisados."
+            ),
+            remediation=None,
+        )
+
+    risk_score = min(100.0, sum(finding.weight for finding in findings))
+    decision: Decision = "BLOCK_AND_REVOKE" if risk_score >= 70.0 else "REQUIRE_MFA"
+    diagnosis_items = [finding.message for finding in findings[:10]]
+    if len(findings) > 10:
+        diagnosis_items.append(f"y {len(findings) - 10} hallazgos adicionales")
+    if snapshot.errors:
+        diagnosis_items.append(
+            "telemetría parcial: " + "; ".join(snapshot.errors[:3])
+        )
+    remediations = list(dict.fromkeys(finding.remediation for finding in findings))
+
+    return _contract_result(
+        decision=decision,
+        risk_score=risk_score,
+        attack_detected=True,
+        attack_type=findings[0].attack_type,
+        ai_diagnosis=(
+            f"Auditoría {mode} de {snapshot.target} con {len(findings)} hallazgos: "
+            + " ".join(diagnosis_items)
+        ),
+        remediation=" ".join(remediations),
+    )
+
+
+async def audit_linux(payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Audita un host o snapshot y devuelve exactamente el contrato IAM.
+
+    ``simulated`` vale ``True`` por defecto para una demostración segura. En modo
+    real se exigen host, usuario y contraseña/llave. Nunca se ejecutan comandos
+    remotos distintos de ``READONLY_SSH_COMMANDS``.
+    """
+    params = dict(payload or {})
+    simulated = _as_bool(params.get("simulated", True))
+    try:
+        if simulated:
+            snapshot = _simulated_snapshot(params)
+        else:
+            credentials = _credentials(params)
+            if paramiko is not None:
+                snapshot = await _collect_paramiko(credentials)
+            else:
+                snapshot = await _collect_openssh(credentials)
+    except ValueError as exc:
+        return _unavailable_result(
+            f"Configuración LINUX_AUDIT inválida: {_clean_error(exc)}",
+            "Aportar host, username y password/key_filename, o ejecutar con simulated=true.",
+        )
+    except _AuditUnavailable as exc:
+        return _unavailable_result(
+            f"No se completó la auditoría SSH de solo lectura: {_clean_error(exc)}",
+            "Validar credenciales, red, known_hosts y disponibilidad de Paramiko/OpenSSH; no reintentar con comandos fuera de la lista blanca.",
+        )
+    except Exception as exc:
+        logger.exception("Fallo inesperado durante la auditoría Linux.")
+        return _unavailable_result(
+            f"La auditoría Linux falló de forma controlada: {_clean_error(exc)}",
+            "Revisar la telemetría del motor y repetir con una configuración SSH válida.",
+        )
+    return _evaluate_snapshot(snapshot)
+
+
+async def audit_linux_ssh(
+    payload: Mapping[str, Any] | None = None,
+    **credentials: Any,
+) -> dict[str, Any]:
+    """Alias explícito que también acepta credenciales como argumentos."""
+    params = dict(payload or {})
+    params.update(credentials)
+    return await audit_linux(params)
+
+
+__all__ = [
+    "READONLY_SSH_COMMANDS",
+    "SSH_TIMEOUT_SECONDS",
+    "audit_linux",
+    "audit_linux_ssh",
+]

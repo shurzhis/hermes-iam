@@ -4,6 +4,7 @@ from datetime import datetime
 from typing import Any
 
 from ninja import Field, Schema
+from pydantic import SecretStr
 
 
 class LoginIn(Schema):
@@ -46,6 +47,28 @@ class AuditCodeOut(Schema):
     alert_dispatched: bool
 
 
+class AuditLinuxIn(Schema):
+    """Credenciales y alcance de POST /api/iam/audit-linux."""
+
+    host: str = Field(..., min_length=1, max_length=253)
+    port: int = Field(22, ge=1, le=65535)
+    username: str = Field(..., min_length=1, max_length=150)
+    password: SecretStr = Field(..., min_length=1, max_length=1024)
+    simulated: bool = True
+
+
+class AuditLinuxOut(Schema):
+    """Resultado del contrato ``evaluate_iam_event`` para ``LINUX_AUDIT``."""
+
+    decision: str
+    risk_score: float
+    attack_detected: bool
+    attack_type: str | None = None
+    ai_diagnosis: str
+    remediation: str | None = None
+    alert_dispatched: bool
+
+
 class TelemetryOut(Schema):
     """Un registro de telemetría tal como lo consume el dashboard."""
 
@@ -71,6 +94,8 @@ class TelemetryListOut(Schema):
 __all__ = [
     "AuditCodeIn",
     "AuditCodeOut",
+    "AuditLinuxIn",
+    "AuditLinuxOut",
     "LoginIn",
     "LoginOut",
     "TelemetryListOut",

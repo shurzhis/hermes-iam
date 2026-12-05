@@ -2,8 +2,11 @@ import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { hermesApi, toApiErrorMessage } from '../api/client'
 import type { AuditResponse, HoneypotKeysResponse, LoginResponse } from '../api/types'
-import { severityClass } from '../utils/severity'
 import EvaluationCard from './EvaluationCard'
+import FindingsList from './FindingsList'
+
+/** Puerto SSH por defecto (RFC 4251 / IANA sshd). */
+const DEFAULT_SSH_PORT = 22
 
 /**
  * Panel izquierdo: controles de simulación Purple Team.
@@ -17,8 +20,13 @@ import EvaluationCard from './EvaluationCard'
  *    Envía el JWT del useState actual como Bearer. El modo (code/jwt/url)
  *    es solo UX: el backend discrimina por prefijo del code_snippet
  *    (eyJ… / http(s)… / resto) según la skill purple-team-semgrep-jwt.
+ *  - Auditoría de host Linux (SSH)          → POST /audit-linux
+ *    Formulario host/port (22)/username/password + checkbox de modo
+ *    simulado. La contraseña vive SOLO en useState durante el formulario
+ *    y se limpia tras cada envío (nunca localStorage/sessionStorage).
+ *    El JWT actual viaja como Authorization: Bearer.
  *
- * Fase siguiente (placeholders): audit-cloud / audit-linux.
+ * Fase siguiente (placeholder): audit-cloud.
  */
 
 interface ControlsPanelProps {
@@ -36,7 +44,6 @@ interface AuditorPlaceholder {
 
 const AUDITORS: readonly AuditorPlaceholder[] = [
   { id: 'audit-cloud', title: 'Auditoría Cloud (ALL/AWS/AZURE/GCP)', endpoint: 'POST /audit-cloud' },
-  { id: 'audit-linux', title: 'Auditoría de host Linux', endpoint: 'POST /audit-linux' },
 ]
 
 type AuditCodeMode = 'code' | 'jwt' | 'url'
@@ -80,6 +87,18 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
   const [auditLoading, setAuditLoading] = useState(false)
   const [auditError, setAuditError] = useState<string | null>(null)
   const [auditResult, setAuditResult] = useState<AuditResponse | null>(null)
+
+  // ---- Auditoría de host Linux / SSH (POST /audit-linux) ----
+  // La contraseña es estado TEMPORAL en memoria: existe solo mientras el
+  // usuario la escribe y se limpia tras el envío. Nada llega a storage.
+  const [linuxHost, setLinuxHost] = useState('')
+  const [linuxPort, setLinuxPort] = useState(String(DEFAULT_SSH_PORT))
+  const [linuxUsername, setLinuxUsername] = useState('')
+  const [linuxPassword, setLinuxPassword] = useState('')
+  const [linuxSimulated, setLinuxSimulated] = useState(true)
+  const [linuxLoading, setLinuxLoading] = useState(false)
+  const [linuxError, setLinuxError] = useState<string | null>(null)
+  const [linuxResult, setLinuxResult] = useState<AuditResponse | null>(null)
 
   async function handleLogin(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
@@ -130,6 +149,38 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
       setAuditError(toApiErrorMessage(error))
     } finally {
       setAuditLoading(false)
+    }
+  }
+
+  async function handleAuditLinux(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    const host = linuxHost.trim()
+    const username = linuxUsername.trim()
+    if (host.length === 0 || username.length === 0) return
+
+    const port = Number.parseInt(linuxPort, 10)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      setLinuxError('Puerto SSH inválido (rango 1-65535).')
+      return
+    }
+
+    setLinuxError(null)
+    setLinuxLoading(true)
+    try {
+      // El JWT actual del useState viaja como Authorization: Bearer.
+      const data = await hermesApi.auditLinux(
+        { host, port, username, password: linuxPassword, simulated: linuxSimulated },
+        { token },
+      )
+      setLinuxResult(data)
+    } catch (error) {
+      setLinuxResult(null)
+      setLinuxError(toApiErrorMessage(error))
+    } finally {
+      // Higiene de credenciales: la contraseña deja de existir en memoria
+      // en cuanto termina la petición (nunca se persistió en storage).
+      setLinuxPassword('')
+      setLinuxLoading(false)
     }
   }
 
@@ -308,42 +359,118 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
           {auditResult !== null && (
             <>
               <EvaluationCard title="Evaluación · CODE_AUDIT" evaluation={auditResult} />
-              {auditResult.findings !== undefined && auditResult.findings.length > 0 && (
-                <div className="findings">
-                  <h3 className="findings__title">
-                    Hallazgos · {auditResult.total_issues ?? auditResult.findings.length}
-                  </h3>
-                  <ul className="findings__list">
-                    {auditResult.findings.map((finding, index) => (
-                      <li key={index} className="finding">
-                        <span className={severityClass(finding.severity)}>
-                          {finding.severity}
-                        </span>
-                        <div className="finding__body">
-                          <p className="finding__rule">
-                            {finding.issue ?? finding.rule ?? 'FINDING'}
-                          </p>
-                          {(finding.resource ?? finding.platform) !== undefined && (
-                            <p className="finding__meta">
-                              {finding.resource ?? finding.platform}
-                            </p>
-                          )}
-                          {(finding.detail ?? finding.message) !== undefined && (
-                            <p className="finding__detail">
-                              {finding.detail ?? finding.message}
-                            </p>
-                          )}
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
+              {auditResult.findings !== undefined && (
+                <FindingsList
+                  findings={auditResult.findings}
+                  total={auditResult.total_issues}
+                />
               )}
             </>
           )}
         </section>
 
-        {/* Auditores de nube / Linux — fase siguiente. */}
+        {/* Auditoría de host Linux (SSH): POST /audit-linux con JWT actual.
+            La contraseña es estado temporal en memoria y se limpia tras el envío. */}
+        <section className="control" aria-labelledby="control-audit-linux-title">
+          <h2 id="control-audit-linux-title">Auditoría de host Linux (SSH)</h2>
+          <code className="control__endpoint">POST /audit-linux</code>
+          <p className="control__hint">
+            Postura de identidades del host (usuarios, sudo, llaves SSH). La
+            credencial vive solo en memoria durante el formulario y se limpia tras
+            el envío: jamás se persiste en storage.
+          </p>
+          <form className="form" onSubmit={handleAuditLinux}>
+            <div className="field-row">
+              <label className="field">
+                <span>Host</span>
+                <input
+                  value={linuxHost}
+                  onChange={(event) => setLinuxHost(event.target.value)}
+                  placeholder="203.0.113.10"
+                  autoComplete="off"
+                  spellCheck={false}
+                  required
+                />
+              </label>
+              <label className="field field--port">
+                <span>Puerto</span>
+                <input
+                  type="number"
+                  min={1}
+                  max={65535}
+                  value={linuxPort}
+                  onChange={(event) => setLinuxPort(event.target.value)}
+                  autoComplete="off"
+                  required
+                />
+              </label>
+            </div>
+            <label className="field">
+              <span>Usuario SSH</span>
+              <input
+                value={linuxUsername}
+                onChange={(event) => setLinuxUsername(event.target.value)}
+                placeholder="deploy"
+                autoComplete="off"
+                spellCheck={false}
+                required
+              />
+            </label>
+            <label className="field">
+              <span>Contraseña</span>
+              <input
+                type="password"
+                value={linuxPassword}
+                onChange={(event) => setLinuxPassword(event.target.value)}
+                autoComplete="off"
+                required
+              />
+            </label>
+            <label className="check">
+              <input
+                type="checkbox"
+                checked={linuxSimulated}
+                onChange={(event) => setLinuxSimulated(event.target.checked)}
+              />
+              <span>Modo simulado · sin conexión SSH real al host</span>
+            </label>
+            <button
+              type="submit"
+              className="btn btn--primary btn--full"
+              disabled={linuxLoading || token === null}
+            >
+              {linuxLoading
+                ? 'Auditando host…'
+                : linuxSimulated
+                  ? 'Auditar host (simulado)'
+                  : 'Auditar host (SSH real)'}
+            </button>
+          </form>
+          {token === null && (
+            <p className="control__hint">
+              Requiere sesión activa: el JWT actual viaja como Authorization:
+              Bearer. Inicia sesión arriba para habilitar la auditoría.
+            </p>
+          )}
+          {linuxError !== null && (
+            <p className="alert alert--error" role="alert">
+              {linuxError}
+            </p>
+          )}
+          {linuxResult !== null && (
+            <>
+              <EvaluationCard title="Evaluación · LINUX_AUDIT" evaluation={linuxResult} />
+              {linuxResult.findings !== undefined && (
+                <FindingsList
+                  findings={linuxResult.findings}
+                  total={linuxResult.total_issues}
+                />
+              )}
+            </>
+          )}
+        </section>
+
+        {/* Auditor de nube — fase siguiente. */}
         {AUDITORS.map((auditor) => (
           <section key={auditor.id} className="control control--placeholder">
             <h2>{auditor.title}</h2>

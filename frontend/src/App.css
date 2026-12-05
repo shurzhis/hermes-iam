@@ -593,6 +593,43 @@
   box-shadow: 0 0 0 2px var(--accent-soft);
 }
 
+/* ---------- Auditoría Linux: fila host + puerto ---------- */
+
+.field-row {
+  display: grid;
+  grid-template-columns: 1fr 92px;
+  gap: 12px;
+}
+
+.field--port input {
+  text-align: right;
+}
+
+/* ---------- Checkbox de modo simulado ---------- */
+
+.check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12.5px;
+  color: var(--text);
+  cursor: pointer;
+  user-select: none;
+}
+
+.check input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.check input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
 /* ---------- Hallazgos del auditor ---------- */
 
 .findings {
