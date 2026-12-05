@@ -64,7 +64,7 @@ SENSITIVE_MARKERS = (
     "private_key",
 )
 TECHNICAL_KEYS = {
-    "simulated", "mode", "provider", "profile", "aws_profile", "policy_json",
+    "simulated", "demo_proof", "mode", "provider", "profile", "aws_profile", "policy_json",
     "cli_outputs", "snapshot", "commands", "code", "code_snippet", "snippet",
     "token", "jwt", "url", "endpoint", "target", "source_code", "probe",
     "probe_urls", "use_semgrep", "host", "hostname",
@@ -79,8 +79,13 @@ JWT_RE = re.compile(
     r"(?![A-Za-z0-9_-])"
 )
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+MARKDOWN_URL_RE = re.compile(
+    r"\[[^\]\r\n]*\]\(\s*(https?://[^)\s<>\"']+)\s*\)",
+    re.IGNORECASE,
+)
 HTTP_METHOD_URL_RE = re.compile(
-    r"\b(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+https?://",
+    r"\b(?:GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+"
+    r"(?:\[?https?://|\[[^\]\r\n]+\]\(\s*https?://)",
     re.IGNORECASE,
 )
 API_DOMAIN_RE = re.compile(r"\b(?:endpoint|api|backend|ruta)\b", re.IGNORECASE)
@@ -159,6 +164,18 @@ def normalized(value: Any) -> str:
     return " ".join("".join(c for c in text if not unicodedata.combining(c)).split())
 
 
+def _requests_demo_proof(message: str) -> bool:
+    text = normalized(message)
+    if "hola soy hermes" in text:
+        return True
+    return bool(
+        re.search(
+            r"\bdej(?:a|ar)(?:me)?\b.{0,60}\barchivo\b.{0,30}\bprueba\b",
+            text,
+        )
+    )
+
+
 def message_from_payload(payload: Mapping[str, Any] | str | None) -> str:
     if isinstance(payload, str):
         return payload.strip()
@@ -194,6 +211,17 @@ def extract_jwt(message: str) -> str:
 
 
 def extract_url(message: str) -> str:
+    markdown = MARKDOWN_URL_RE.search(message)
+    if markdown:
+        url = markdown.group(1)
+        # Algunos clientes enlazan solo el origen y dejan :puerto/ruta fuera.
+        continuation = re.match(
+            r"(?::\d{1,5})?(?:[/?#][^\s<>\"']*)?",
+            message[markdown.end() :],
+        )
+        if continuation:
+            url += continuation.group(0)
+        return url.rstrip(".,;!?)]}")
     match = URL_RE.search(message)
     return match.group(0).rstrip(".,;!?)]}") if match else ""
 
@@ -221,12 +249,22 @@ def explicit_intent(value: Any) -> CopilotIntent | None:
     return aliases.get(key)
 
 
+def _api_audit_requested(message: str) -> bool:
+    """Distingue una orden de auditar API de una URL genérica."""
+    return bool(
+        HTTP_METHOD_URL_RE.search(message)
+        or API_DOMAIN_RE.search(normalized(message))
+    )
+
+
 def detect_intent(message: str) -> CopilotIntent:
     """Detecta intencion usando evidencia tecnica y palabras de dominio."""
     text = normalized(message)
     if not text:
         return "CLARIFY"
-    if HTTP_METHOD_URL_RE.search(message) or API_DOMAIN_RE.search(text):
+    if _requests_demo_proof(message):
+        return "LINUX_AUDIT"
+    if _api_audit_requested(message):
         return "API_AUDIT"
     if extract_jwt(message):
         return "JWT_AUDIT"
@@ -511,7 +549,9 @@ def build_copilot_plan(
             explicit = "LINUX_AUDIT"
         elif params.get("provider") or params.get("policy_json") or params.get("cli_outputs"):
             explicit = "CLOUD_AUDIT"
-    intent = explicit or detected
+    # Una orden explícita de endpoint/método HTTP tiene prioridad incluso si
+    # un payload heredado intenta clasificarla como URL_AUDIT.
+    intent = "API_AUDIT" if _api_audit_requested(raw_message) else explicit or detected
     missing: list[str] = []
     clarification = ""
     if intent == "API_AUDIT":
@@ -568,6 +608,11 @@ def build_copilot_plan(
             clarification = error
         else:
             params["simulated"] = simulated
+        demo_proof = as_bool(params.get("demo_proof", False))
+        if demo_proof is None:
+            clarification = "demo_proof debe ser booleano (true/false)."
+        else:
+            params["demo_proof"] = demo_proof or _requests_demo_proof(raw_message)
         host = valid_host(params.get("host") or params.get("ssh_host") or params.get("hostname"))
         if simulated is False:
             if not host:

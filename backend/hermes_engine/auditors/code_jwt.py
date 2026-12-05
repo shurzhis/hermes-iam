@@ -320,9 +320,17 @@ async def build_code_owasp_enrichment(
 
 
 def _deduplicate(findings: list[AuditFinding]) -> list[AuditFinding]:
-    unique: dict[tuple[str, int | None], AuditFinding] = {}
+    """Elimina solo duplicados equivalentes; nunca poda por puntuación acumulada."""
+    # Un CRITICAL puede producir risk_score=100 en el nodo, pero los hallazgos
+    # HIGH/MEDIUM/LOW restantes siguen siendo evidencia y deben conservarse.
+    unique: dict[tuple[str, int | None, str, str], AuditFinding] = {}
     for finding in findings:
-        key = (finding["attack_type"], finding["line"])
+        key = (
+            finding["attack_type"],
+            finding["line"],
+            finding["message"],
+            finding["remediation"],
+        )
         current = unique.get(key)
         if current is None or _SEVERITY_ORDER[finding["severity"]] < _SEVERITY_ORDER[
             current["severity"]
@@ -883,6 +891,8 @@ async def audit_code(
         return await _audit_url(content, probe_urls)
 
     findings: list[AuditFinding] = []
+    # Las fuentes y reglas se agotan siempre: un hallazgo CRITICAL (100 de
+    # riesgo en la capa de decisión) nunca suprime los secundarios.
     if use_semgrep and content:
         findings.extend(await _semgrep_findings(content))
     findings.extend(_heuristic_code_findings(content))

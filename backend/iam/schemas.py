@@ -54,6 +54,11 @@ class AuditApiIn(Schema):
     ``headers`` y ``body`` viajan al destino auditado tal cual (el probe es
     real), pero jamás se persisten: la copia almacenada se redacta por
     nombre de cabecera sensible y por literales antes de tocar la BD.
+
+    ``token`` es el alias de conveniencia propuesto por el frontend
+    (``{method, url, token?}``): se convierte en ``Authorization: Bearer …``
+    para el sondeo y NO llega al motor ni a la persistencia cruda. Si
+    ``headers`` ya incluye ``Authorization``, esa cabecera explícita gana.
     """
 
     url: str = Field(
@@ -73,6 +78,14 @@ class AuditApiIn(Schema):
     headers: dict[str, str] | None = Field(
         None,
         description="Cabeceras de la petición (p. ej. Authorization); máx. 30.",
+    )
+    token: SecretStr | None = Field(
+        None,
+        max_length=8192,
+        description=(
+            "Bearer OPCIONAL para el sondeo del destino (alias de headers."
+            "Authorization). Nunca se persiste ni viaja al motor."
+        ),
     )
     body: str | None = Field(
         None,
@@ -115,7 +128,13 @@ class AuditApiIn(Schema):
 
 
 class AuditApiOut(Schema):
-    """Contrato ``evaluate_iam_event`` + observaciones deterministas del probe."""
+    """Contrato ``evaluate_iam_event`` + observaciones deterministas del probe.
+
+    Las 7 claves provienen de ``evaluate_iam_event("API_AUDIT", ...)`` con
+    los textos saneados (ningún token de la petición se repite en la
+    respuesta); ``status_code`` y ``probe_findings`` son las observaciones
+    del sondeo ejecutado por ``iam`` contra el destino solicitado.
+    """
 
     decision: str
     risk_score: float
@@ -126,6 +145,8 @@ class AuditApiOut(Schema):
     alert_dispatched: bool
     status_code: int | None = Field(
         None,
+        ge=100,
+        le=599,
         description=(
             "HTTP status observado en el destino; null si no se sondeó "
             "(destino interno o inaccesible)."
@@ -249,6 +270,8 @@ class ChatOut(Schema):
 
 
 __all__ = [
+    "AuditApiIn",
+    "AuditApiOut",
     "AuditCloudIn",
     "AuditCloudOut",
     "AuditCodeIn",

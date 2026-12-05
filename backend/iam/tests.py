@@ -14,6 +14,10 @@ Cubierto:
 - GET /telemetry: 401 sin token, 401 con token inválido, 200 con datos.
 - POST /api/iam/audit-linux: evaluación, telemetría/hallazgo y redacción de clave.
 - POST /api/iam/audit-cloud: modo real, profile seguro y secreto AWS redactado.
+- POST /audit-api (alias /api/iam/audit-api): sondeo real del destino con
+  redacción de cabeceras/URL/body (jamás tokens en BD), motor API_AUDIT con
+  URL+contexto, bloqueo de metadata de nube, sobrescritura saneada de la
+  telemetría del motor y visibilidad en GET /telemetry.
 - POST /api/iam/chat (alias /chat): conversación sin evaluación ni telemetría;
   Bearer opcional (401 si es inválido); JWT->CODE_AUDIT con el token
   redactado en BD y en la respuesta; cloud/linux simulados desde el chat;
@@ -500,6 +504,246 @@ class CloudAuditEndpointTests(TestCase):
 
         self.assertEqual(evaluate_mock.await_count, 0)
         self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+
+class ApiAuditEndpointTests(TestCase):
+    """POST /audit-api (alias /api/iam/audit-api): sondeo real + ``API_AUDIT``.
+
+    El sondeo apunta a 127.0.0.1:9 (puerto discard): conexión rechazada al
+    instante, sin red ni DNS, para que las observaciones del probe sean
+    deterministas en cualquier entorno.
+    """
+
+    _SAMPLE_JWT = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "dozjgSryuFBqKG2QcKuHhTBRw2Zs5C7PQXfH3E"
+    )
+    _UNREACHABLE_URL = "http://127.0.0.1:9/api/v1/keys"
+    _BODY_SECRET = "hunter2-super-secret"
+
+    def _result(self, **overrides) -> dict:
+        base = {
+            "decision": "BLOCK_AND_REVOKE",
+            "risk_score": 95.0,
+            "attack_detected": True,
+            "attack_type": "API_UNAUTHENTICATED_ACCESS",
+            "ai_diagnosis": "Sondeo anónimo aceptado (GET respondió 200).",
+            "remediation": "Exigir autenticación y autorización por objeto en la ruta.",
+            "alert_dispatched": False,
+        }
+        base.update(overrides)
+        return base
+
+    def _request_data(self) -> dict:
+        return {
+            "url": f"{self._UNREACHABLE_URL}?access_token={self._SAMPLE_JWT}",
+            "method": "GET",
+            "headers": {
+                "Authorization": f"Bearer {self._SAMPLE_JWT}",
+                "X-Api-Key": "local-key-without-literal-shape",
+                "Accept": "application/json",
+            },
+            "token": self._SAMPLE_JWT,
+            "body": f'{{"password": "{self._BODY_SECRET}", "note": "ok"}}',
+        }
+
+    @patch("iam.routers.audit_api.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_audit_api_persists_redacted_and_never_stores_tokens(
+        self, evaluate_mock
+    ):
+        evaluate_mock.return_value = self._result(
+            ai_diagnosis=(
+                f"GET {self._UNREACHABLE_URL}?access_token={self._SAMPLE_JWT} "
+                f"respondió 200 con Bearer {self._SAMPLE_JWT}."
+            )
+        )
+        response = await AsyncClient().post(
+            "/audit-api", self._request_data(), content_type="application/json"
+        )
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["decision"], "BLOCK_AND_REVOKE")
+        self.assertEqual(body["attack_type"], "API_UNAUTHENTICATED_ACCESS")
+        self.assertIsNone(body["status_code"])
+        self.assertTrue(body["probe_findings"])
+        self.assertIn("[REDACTED]", body["ai_diagnosis"])
+        self.assertNotIn(self._SAMPLE_JWT, response.content.decode())
+
+        # El motor recibe la URL y el contexto, NUNCA headers/body/token.
+        evaluate_mock.assert_awaited_once()
+        event_type, engine_payload = evaluate_mock.await_args.args
+        self.assertEqual(event_type, "API_AUDIT")
+        self.assertEqual(evaluate_mock.await_args.kwargs, {"persist_fallback": False})
+        self.assertEqual(engine_payload["url"], self._request_data()["url"])
+        self.assertEqual(engine_payload["method"], "GET")
+        for forbidden in ("headers", "body", "token"):
+            self.assertNotIn(forbidden, engine_payload)
+
+        # Telemetría persistida con la copia saneada.
+        telemetry = await TelemetryLog.objects.aget(event_type="API_AUDIT")
+        self.assertEqual(telemetry.decision, "BLOCK_AND_REVOKE")
+        stored = telemetry.payload
+        self.assertEqual(stored["headers"]["Authorization"], "[REDACTED]")
+        self.assertEqual(stored["headers"]["X-Api-Key"], "[REDACTED]")
+        self.assertEqual(stored["headers"]["Accept"], "application/json")
+        self.assertIn("[REDACTED]", stored["body"])
+        self.assertIn("access_token=[REDACTED]", stored["url"])
+        self.assertIsNone(stored["probe"]["status_code"])
+        self.assertTrue(stored["probe"]["findings"])
+        self.assertNotIn(self._SAMPLE_JWT, str(stored))
+        self.assertNotIn(self._BODY_SECRET, str(stored))
+
+        # Hallazgo con severidad por riesgo y textos saneados.
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(finding.severity, SecurityFinding.Severity.CRITICAL)
+        self.assertIn("[REDACTED]", finding.ai_diagnosis)
+        self.assertNotIn(self._SAMPLE_JWT, finding.ai_diagnosis)
+
+    @patch("iam.routers.audit_api.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_alias_path_matches_primary_path(self, evaluate_mock):
+        evaluate_mock.return_value = self._result()
+        client = AsyncClient()
+        payloads = []
+        for path in ("/audit-api", "/api/iam/audit-api"):
+            with self.subTest(path=path):
+                response = await client.post(
+                    path, self._request_data(), content_type="application/json"
+                )
+                self.assertEqual(response.status_code, 200, msg=response.content)
+                payloads.append(response.json())
+        self.assertEqual(payloads[0], payloads[1])
+        self.assertEqual(await TelemetryLog.objects.acount(), 2)
+
+    @patch("iam.routers.audit_api.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_metadata_target_is_never_probed(self, evaluate_mock):
+        evaluate_mock.return_value = self._result(attack_type="METADATA_TARGET_BLOCKED")
+        response = await AsyncClient().post(
+            "/audit-api",
+            {"url": "http://169.254.169.254/latest/meta-data", "method": "GET"},
+            content_type="application/json",
+        )
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertIsNone(body["status_code"])
+        self.assertTrue(
+            any("Destino bloqueado" in finding for finding in body["probe_findings"])
+        )
+        # El motor sigue recibiendo la URL: su auditor aplica el mismo bloqueo
+        # y reporta METADATA_TARGET_BLOCKED en producción.
+        evaluate_mock.assert_awaited_once()
+        self.assertEqual(
+            evaluate_mock.await_args.args[1]["url"],
+            "http://169.254.169.254/latest/meta-data",
+        )
+        telemetry = await TelemetryLog.objects.aget(event_type="API_AUDIT")
+        self.assertTrue(
+            any(
+                "Destino bloqueado" in finding
+                for finding in telemetry.payload["probe"]["findings"]
+            )
+        )
+
+    @patch("iam.routers.audit_api.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_invalid_requests_never_reach_engine(self, evaluate_mock):
+        client = AsyncClient()
+        invalid_payloads = (
+            {"url": "ftp://example.com/x", "method": "GET"},
+            {"url": "http://user:pass@example.com/x", "method": "GET"},
+            {"url": "http://example.com/x", "method": "TRACE"},
+            {"url": "http://example.com/x", "headers": {"Bad\rName": "value"}},
+            {"url": "http://example.com/x", "headers": {"X": "value\rinjection"}},
+        )
+        for data in invalid_payloads:
+            with self.subTest(data=data):
+                response = await client.post(
+                    "/audit-api", data, content_type="application/json"
+                )
+                self.assertEqual(response.status_code, 422)
+        self.assertEqual(evaluate_mock.await_count, 0)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    @patch("iam.routers.audit_api.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_engine_persisted_raw_payload_is_overwritten_sanitized(
+        self, evaluate_mock
+    ):
+        data = self._request_data()
+        result = self._result(
+            ai_diagnosis=f"El endpoint aceptó Bearer {self._SAMPLE_JWT} sin validarlo."
+        )
+
+        async def persist_engine_raw(event_type, payload, **_kwargs):
+            telemetry = await TelemetryLog.objects.acreate(
+                event_type=event_type,
+                payload={
+                    **payload,
+                    "headers": {"Authorization": f"Bearer {self._SAMPLE_JWT}"},
+                },
+                source_ip=payload["source_ip"],
+                user_agent=payload["user_agent"],
+                risk_score=result["risk_score"],
+                decision=result["decision"],
+                attack_detected=True,
+            )
+            await SecurityFinding.objects.acreate(
+                telemetry_log=telemetry,
+                event_type=event_type,
+                attack_type=result["attack_type"],
+                severity=SecurityFinding.Severity.CRITICAL,
+                risk_score=result["risk_score"],
+                ai_diagnosis=result["ai_diagnosis"],
+                remediation=result["remediation"],
+                source_ip=payload["source_ip"],
+                alert_dispatched=False,
+            )
+            return result
+
+        evaluate_mock.side_effect = persist_engine_raw
+        response = await AsyncClient().post(
+            "/audit-api", data, content_type="application/json"
+        )
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        self.assertEqual(await TelemetryLog.objects.acount(), 1)
+        self.assertEqual(await SecurityFinding.objects.acount(), 1)
+        telemetry = await TelemetryLog.objects.aget(event_type="API_AUDIT")
+        self.assertEqual(telemetry.payload["headers"]["Authorization"], "[REDACTED]")
+        self.assertNotIn(self._SAMPLE_JWT, str(telemetry.payload))
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertIn("[REDACTED]", finding.ai_diagnosis)
+        self.assertNotIn(self._SAMPLE_JWT, finding.ai_diagnosis)
+        self.assertNotIn(self._SAMPLE_JWT, response.content.decode())
+
+    @patch("iam.routers.audit_api.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_telemetry_dashboard_lists_api_audit_events(self, evaluate_mock):
+        evaluate_mock.return_value = self._result()
+        await AsyncClient().post(
+            "/audit-api", self._request_data(), content_type="application/json"
+        )
+        user = await _create_user("radar", "RadarPass!")
+        token = create_access_token(user)
+
+        response = await AsyncClient().get(
+            "/telemetry?event_type=API_AUDIT",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["count"], 1)
+        item = body["items"][0]
+        self.assertEqual(item["event_type"], "API_AUDIT")
+        self.assertEqual(item["decision"], "BLOCK_AND_REVOKE")
+        self.assertIn("[REDACTED]", str(item["payload"]))
+        self.assertNotIn(self._SAMPLE_JWT, str(item["payload"]))
+
+        # El filtro negativo demuestra que la choice quedó registrada.
+        response = await AsyncClient().get(
+            "/telemetry?event_type=HONEYPOT",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(response.json()["count"], 0)
 
 
 class ChatCopilotEndpointTests(ForceFallbackMixin, TestCase):

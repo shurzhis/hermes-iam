@@ -8,8 +8,9 @@ persistir telemetría y hallazgos sin ambigüedad:
 - ``User``                 : usuario personalizado (AUTH_USER_MODEL) con
                              embedding de comportamiento (pgvector, 8 dims).
 - ``TelemetryLog``         : un registro por cada evento evaluado por el motor
-                             (LOGIN / HONEYPOT / CODE_AUDIT / AWS_AUDIT /
-                             CLOUD_AUDIT / LINUX_AUDIT) con la decisión resultante.
+                             (LOGIN / HONEYPOT / CODE_AUDIT / API_AUDIT /
+                             AWS_AUDIT / CLOUD_AUDIT / LINUX_AUDIT) con la
+                             decisión resultante.
 - ``SecurityFinding``     : hallazgo de seguridad creado cuando el motor detecta
                              un ataque o una anomalía relevante.
 - ``OwaspKnowledgeChunk`` : fragmento de conocimiento OWASP (Top 10:2025 y
@@ -80,6 +81,7 @@ class TelemetryLog(models.Model):
         LOGIN = 'LOGIN', 'Login'
         HONEYPOT = 'HONEYPOT', 'Honeypot'
         CODE_AUDIT = 'CODE_AUDIT', 'Code audit'
+        API_AUDIT = 'API_AUDIT', 'API audit'
         AWS_AUDIT = 'AWS_AUDIT', 'AWS audit'
         CLOUD_AUDIT = 'CLOUD_AUDIT', 'Multi-cloud audit'
         LINUX_AUDIT = 'LINUX_AUDIT', 'Linux audit'

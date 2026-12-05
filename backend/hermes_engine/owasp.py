@@ -81,7 +81,7 @@ WITH owasp_chunks AS (
         ) AS lexical_score
     FROM rag_chunks
     WHERE metadata @> '{"category":"owasp"}'::jsonb
-       OR source ILIKE 'OWASP-%'
+       OR source ILIKE 'OWASP-%%'
 ),
 anchor AS (
     SELECT embedding

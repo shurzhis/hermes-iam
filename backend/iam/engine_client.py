@@ -57,6 +57,7 @@ logger = logging.getLogger(__name__)
 EVENT_LOGIN = "LOGIN"
 EVENT_HONEYPOT = "HONEYPOT"
 EVENT_CODE_AUDIT = "CODE_AUDIT"
+EVENT_API_AUDIT = "API_AUDIT"
 EVENT_AWS_AUDIT = "AWS_AUDIT"
 EVENT_CLOUD_AUDIT = "CLOUD_AUDIT"
 EVENT_LINUX_AUDIT = "LINUX_AUDIT"
@@ -516,6 +517,7 @@ def build_user_embedding(payload: dict[str, Any]) -> list[float] | None:
 
 
 __all__ = [
+    "EVENT_API_AUDIT",
     "EVENT_AWS_AUDIT",
     "EVENT_CHAT_COPILOT",
     "EVENT_CLOUD_AUDIT",
