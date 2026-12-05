@@ -8,6 +8,8 @@ from langgraph.graph import END, START, StateGraph
 
 from hermes_engine.nodes import (
     IAMState,
+    api_audit_node,
+    chat_copilot_node,
     cloud_audit_node,
     code_audit_node,
     fast_login_node,
@@ -18,8 +20,23 @@ from hermes_engine.nodes import (
     persist_result_node,
 )
 
-_SUPPORTED_EVENTS = {"LOGIN", "HONEYPOT", "CODE_AUDIT", "CLOUD_AUDIT", "LINUX_AUDIT"}
-_EVENT_ALIASES = {"AUDIT_CODE": "CODE_AUDIT"}
+_SUPPORTED_EVENTS = {
+    "LOGIN",
+    "HONEYPOT",
+    "CODE_AUDIT",
+    "API_AUDIT",
+    "CLOUD_AUDIT",
+    "LINUX_AUDIT",
+    "CHAT_COPILOT",
+}
+_EVENT_ALIASES = {
+    "AUDIT_API": "API_AUDIT",
+    "API_ENDPOINT_AUDIT": "API_AUDIT",
+    "ENDPOINT_AUDIT": "API_AUDIT",
+    "AUDIT_CODE": "CODE_AUDIT",
+    "COPILOT": "CHAT_COPILOT",
+    "CHAT": "CHAT_COPILOT",
+}
 
 
 def _route_event(state: IAMState) -> str:
@@ -27,10 +44,14 @@ def _route_event(state: IAMState) -> str:
         return "login"
     if state["event_type"] == "HONEYPOT":
         return "honeypot"
+    if state["event_type"] == "API_AUDIT":
+        return "api_audit"
     if state["event_type"] == "CLOUD_AUDIT":
         return "cloud_audit"
     if state["event_type"] == "LINUX_AUDIT":
         return "linux_audit"
+    if state["event_type"] == "CHAT_COPILOT":
+        return "chat_copilot"
     return "code_audit"
 
 
@@ -43,8 +64,10 @@ def _build_graph():
     builder.add_node("login_context", login_context_node)
     builder.add_node("honeypot_context", honeypot_context_node)
     builder.add_node("code_audit", code_audit_node)
+    builder.add_node("api_audit", api_audit_node)
     builder.add_node("cloud_audit", cloud_audit_node)
     builder.add_node("linux_audit", linux_audit_node)
+    builder.add_node("chat_copilot", chat_copilot_node)
     builder.add_node("fast_login", fast_login_node)
     builder.add_node("llm_analysis", llm_analysis_node)
     builder.add_node("persist_result", persist_result_node)
@@ -56,8 +79,10 @@ def _build_graph():
             "login": "login_context",
             "honeypot": "honeypot_context",
             "code_audit": "code_audit",
+            "api_audit": "api_audit",
             "cloud_audit": "cloud_audit",
             "linux_audit": "linux_audit",
+            "chat_copilot": "chat_copilot",
         },
     )
     builder.add_conditional_edges(
@@ -67,8 +92,10 @@ def _build_graph():
     )
     builder.add_edge("honeypot_context", "llm_analysis")
     builder.add_edge("code_audit", "persist_result")
+    builder.add_edge("api_audit", "persist_result")
     builder.add_edge("cloud_audit", "persist_result")
     builder.add_edge("linux_audit", "persist_result")
+    builder.add_edge("chat_copilot", "persist_result")
     builder.add_edge("fast_login", "persist_result")
     builder.add_edge("llm_analysis", "persist_result")
     builder.add_edge("persist_result", END)

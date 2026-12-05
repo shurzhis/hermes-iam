@@ -10,6 +10,13 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
+from hermes_engine.owasp import (
+    owasp_diagnosis,
+    owasp_query,
+    owasp_remediation,
+    search_owasp_context,
+)
+
 logger = logging.getLogger(__name__)
 
 Decision = Literal["ALLOW", "REQUIRE_MFA", "BLOCK_AND_REVOKE"]
@@ -1400,6 +1407,25 @@ async def audit_cloud(
             remediation=None,
         )
 
+    try:
+        owasp_chunks = await search_owasp_context(
+            owasp_query(
+                ranked[0].attack_type,
+                ranked[0].message,
+                ranked[0].remediation,
+            ),
+            top_k=2,
+        )
+    except Exception:
+        logger.warning(
+            "Falló la recuperación OWASP para %s; se usará la referencia local.",
+            ranked[0].attack_type,
+            exc_info=True,
+        )
+        owasp_chunks = []
+    owasp_diagnosis_suffix = owasp_diagnosis(ranked[0].attack_type, owasp_chunks)
+    owasp_guidance = owasp_remediation(ranked[0].attack_type, owasp_chunks)
+
     # El hallazgo principal determina el riesgo; evidencias adicionales aumentan
     # la confianza sin permitir que el score supere 100.
     risk_score = min(100.0, ranked[0].weight + min(15.0, (len(ranked) - 1) * 5.0))
@@ -1417,8 +1443,10 @@ async def audit_cloud(
         ai_diagnosis=(
             f"CLOUD_AUDIT {provider} sobre {execution_label}: {len(ranked)} hallazgos. "
             + " ".join(diagnosis_items)
+            + owasp_diagnosis_suffix
         ),
-        remediation=_build_cloud_remediation(ranked),
+        remediation=_build_cloud_remediation(ranked)
+        + (f"\n\n{owasp_guidance}" if owasp_guidance else ""),
     )
 
 

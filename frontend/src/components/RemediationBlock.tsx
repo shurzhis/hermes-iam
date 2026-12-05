@@ -5,8 +5,8 @@ import { useEffect, useRef, useState } from 'react'
  * (código corregido, guía JWT o configuración cloud/Linux) y botón
  * "Copiar parche" basado en `navigator.clipboard.writeText`.
  *
- * Se usa en `EvaluationCard` (resultados de login/honeytoken/auditorías) y
- * en los detalles de incidente del radar. El contenido viaja al
+ * Se usa en las respuestas de Hermes de la consola de chat (izquierda) y
+ * en los incidentes expandidos del radar (derecha). El contenido viaja al
  * portapapeles — única exportación permitida: nada se persiste en storage
  * (skill react-purple-telemetry).
  *

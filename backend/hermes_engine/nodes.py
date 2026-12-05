@@ -1,4 +1,4 @@
-"""Nodos LangGraph para LOGIN, HONEYPOT y auditorías de código/cloud/Linux."""
+"""Nodos LangGraph para LOGIN, HONEYPOT, auditorías y CHAT_COPILOT."""
 
 from __future__ import annotations
 
@@ -15,11 +15,23 @@ from langchain_openai import ChatOpenAI
 from pgvector.django import CosineDistance
 from pydantic import BaseModel, Field
 
+from hermes_engine.auditors.api_endpoint import audit_api_endpoint
+from hermes_engine.auditors.chat_copilot import (
+    execute_copilot_plan,
+    message_from_payload,
+    safe_copilot_plan,
+    sanitize_copilot_payload,
+)
 from hermes_engine.auditors.cloud_cli import audit_cloud
-from hermes_engine.auditors.code_jwt import audit_code, build_code_remediation
+from hermes_engine.auditors.code_jwt import (
+    audit_code,
+    build_code_owasp_enrichment,
+    build_code_remediation,
+)
 from hermes_engine.auditors.linux_ssh import audit_linux
 from hermes_engine.behavior import build_behavior_vector
 from hermes_engine.mcp_tools.notifier import notify_developers_attack
+from hermes_engine.owasp import search_owasp_context
 from iam.models import SecurityFinding, TelemetryLog, User
 
 logger = logging.getLogger(__name__)
@@ -46,6 +58,7 @@ class IAMState(TypedDict, total=False):
     ai_diagnosis: str
     remediation: str | None
     alert_dispatched: bool
+    copilot_intent: str
 
 
 class LLMAssessment(BaseModel):
@@ -367,6 +380,10 @@ async def code_audit_node(state: IAMState) -> IAMState:
         if risk_score >= 35.0
         else "ALLOW"
     )
+    owasp_diagnosis_suffix, owasp_guidance = await build_code_owasp_enrichment(
+        ranked[0],
+        search_context=search_owasp_context,
+    )
     diagnosis_items = [
         f"[{item['severity']}] {item['attack_type']}: {item['message']}"
         + (f" (línea {item['line']})" if item["line"] else "")
@@ -381,9 +398,20 @@ async def code_audit_node(state: IAMState) -> IAMState:
         "risk_score": risk_score,
         "attack_detected": True,
         "attack_type": ranked[0]["attack_type"],
-        "ai_diagnosis": "; ".join(diagnosis_items),
-        "remediation": build_code_remediation(ranked),
+        "ai_diagnosis": "; ".join(diagnosis_items) + owasp_diagnosis_suffix,
+        "remediation": build_code_remediation(ranked)
+        + (f"\n\n{owasp_guidance}" if owasp_guidance else ""),
         "alert_dispatched": False,
+    }
+
+
+async def api_audit_node(state: IAMState) -> IAMState:
+    """Evalúa endpoints/backend y delega persistencia/alertas al nodo común."""
+    result = await audit_api_endpoint(state["payload"])
+    return {
+        "user": None,
+        "behavior_anomaly": False,
+        **result,
     }
 
 
@@ -403,6 +431,25 @@ async def linux_audit_node(state: IAMState) -> IAMState:
     return {
         "user": None,
         "behavior_anomaly": False,
+        **result,
+    }
+
+
+async def chat_copilot_node(state: IAMState) -> IAMState:
+    """Clasifica el mensaje, ejecuta una herramienta permitida y redacta telemetría segura."""
+    original_payload = state["payload"]
+    plan = safe_copilot_plan(message_from_payload(original_payload), original_payload)
+    result = await execute_copilot_plan(plan)
+    safe_payload = sanitize_copilot_payload(original_payload)
+    safe_payload["copilot_intent"] = str(plan.get("intent") or "CLARIFY")
+    parameters = plan.get("parameters")
+    if isinstance(parameters, Mapping) and "simulated" in parameters:
+        safe_payload["copilot_simulated"] = parameters["simulated"]
+    return {
+        "payload": safe_payload,
+        "user": None,
+        "behavior_anomaly": False,
+        "copilot_intent": str(plan.get("intent") or "CLARIFY"),
         **result,
     }
 
@@ -493,6 +540,8 @@ async def persist_result_node(state: IAMState) -> IAMState:
 __all__ = [
     "BEHAVIOR_DISTANCE_THRESHOLD",
     "IAMState",
+    "api_audit_node",
+    "chat_copilot_node",
     "cloud_audit_node",
     "code_audit_node",
     "fast_login_node",

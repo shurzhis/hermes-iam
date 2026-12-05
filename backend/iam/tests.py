@@ -14,6 +14,13 @@ Cubierto:
 - GET /telemetry: 401 sin token, 401 con token inválido, 200 con datos.
 - POST /api/iam/audit-linux: evaluación, telemetría/hallazgo y redacción de clave.
 - POST /api/iam/audit-cloud: modo real, profile seguro y secreto AWS redactado.
+- POST /api/iam/chat (alias /chat): conversación sin evaluación ni telemetría;
+  Bearer opcional (401 si es inválido); JWT->CODE_AUDIT con el token
+  redactado en BD y en la respuesta; cloud/linux simulados desde el chat;
+  linux real guiado al endpoint dedicado; preferencia por la respuesta e
+  intención conversacionales del motor sin duplicar la auditoría cuando el
+  motor atendió el turno; sobrescritura saneada de la telemetría que
+  persista el motor; remediación multi-línea íntegra.
 - Remediation multi-línea íntegra en auditorías y ambas rutas de telemetría.
 - CORS: preflight para http://localhost:5173 (rama sync y async del middleware).
 """
@@ -492,6 +499,353 @@ class CloudAuditEndpointTests(TestCase):
                 self.assertEqual(response.status_code, 422)
 
         self.assertEqual(evaluate_mock.await_count, 0)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+
+class ChatCopilotEndpointTests(ForceFallbackMixin, TestCase):
+    """POST /api/iam/chat (alias /chat): copiloto con auditorías condicionales."""
+
+    _SAMPLE_JWT = (
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+        "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+        "dozjgSryuFBqKG2QcKuHhTBRw2Zs5C7PQXfH3E"
+    )
+
+    @staticmethod
+    def _audit_result(**overrides):
+        base = {
+            "decision": "BLOCK_AND_REVOKE",
+            "risk_score": 95.0,
+            "attack_detected": True,
+            "attack_type": "JWT_ALG_NONE",
+            "ai_diagnosis": "El token admite alg none y carece de exp.",
+            "remediation": "Firma el JWT con HS256 y exige exp, iat y jti.",
+            "alert_dispatched": False,
+            "persisted_by_engine": False,
+        }
+        base.update(overrides)
+        return base
+
+    async def _post_chat(self, client, payload, headers=None):
+        return await client.post(
+            "/chat", payload, content_type="application/json", headers=headers or {}
+        )
+
+    async def test_plain_conversation_has_no_evaluation_and_no_telemetry(self):
+        response = await self._post_chat(
+            AsyncClient(), {"message": "hola, ¿quién eres y qué puedes hacer?"}
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["intent"], "chat")
+        self.assertIsNone(body["evaluation"])
+        self.assertIn("copiloto", body["reply"])
+        # Conversación simple: el chat NUNCA registra telemetría.
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+        self.assertEqual(await SecurityFinding.objects.acount(), 0)
+
+    async def test_alias_path_matches_primary_path(self):
+        client = AsyncClient()
+        for path in ("/api/iam/chat", "/chat"):
+            with self.subTest(path=path):
+                response = await client.post(
+                    path,
+                    {"message": "qué puedes auditarme?"},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(response.json()["intent"], "chat")
+
+    async def test_chat_requires_message(self):
+        response = await self._post_chat(AsyncClient(), {})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    async def test_invalid_bearer_token_is_rejected(self):
+        client = AsyncClient()
+        response = await self._post_chat(
+            client,
+            {"message": "hola"},
+            headers={"Authorization": "Bearer garbage.token.here"},
+        )
+        self.assertEqual(response.status_code, 401)
+        # Un token roto no se ignora: es un intento de auth, no ausencia.
+        response = await self._post_chat(
+            client, {"message": "hola"}, headers={"Authorization": "Basic abc"}
+        )
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_jwt_message_runs_code_audit_and_persists_redacted(self, evaluate_mock):
+        evaluate_mock.return_value = self._audit_result()
+        message = f"¿Puedes revisar este token de acceso? {self._SAMPLE_JWT}"
+        response = await self._post_chat(AsyncClient(), {"message": message})
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["intent"], "audit_code")
+        self.assertIsNotNone(body["evaluation"])
+        self.assertEqual(body["evaluation"]["decision"], "BLOCK_AND_REVOKE")
+        self.assertIn("auditoría de código", body["reply"])
+
+        evaluate_mock.assert_awaited_once()
+        event_type, engine_payload = evaluate_mock.await_args.args
+        self.assertEqual(event_type, "AUDIT_CODE")
+        self.assertEqual(engine_payload["input_type"], "jwt")
+        # El motor recibe el mensaje CRUDO (auditoría real, efímero).
+        self.assertEqual(engine_payload["token"], message.strip())
+        self.assertIn("audit_id", engine_payload)
+        self.assertEqual(evaluate_mock.await_args.kwargs, {"persist_fallback": False})
+
+        telemetry = await TelemetryLog.objects.aget(event_type="CODE_AUDIT")
+        self.assertEqual(telemetry.decision, "BLOCK_AND_REVOKE")
+        self.assertIn("[REDACTED]", telemetry.payload["token"])
+        self.assertNotIn(self._SAMPLE_JWT, str(telemetry.payload))
+
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(finding.attack_type, "JWT_ALG_NONE")
+        self.assertEqual(finding.severity, SecurityFinding.Severity.CRITICAL)
+
+        self.assertNotIn(self._SAMPLE_JWT, response.content.decode())
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_engine_persisted_raw_payload_is_overwritten_sanitized(self, evaluate_mock):
+        message = f"revisa este jwt: {self._SAMPLE_JWT}"
+
+        async def persist_engine_raw(event_type, payload, **_kwargs):
+            # Simula al motor persistiendo el payload CRUDO (como persist_result_node).
+            await TelemetryLog.objects.acreate(
+                event_type="CODE_AUDIT",
+                payload=dict(payload),
+                risk_score=95.0,
+                decision="BLOCK_AND_REVOKE",
+                attack_detected=True,
+            )
+            return self._audit_result()
+
+        evaluate_mock.side_effect = persist_engine_raw
+        response = await self._post_chat(AsyncClient(), {"message": message})
+        self.assertEqual(response.status_code, 200, msg=response.content)
+
+        # La correlación por audit_id garantiza un único registro, saneado.
+        self.assertEqual(await TelemetryLog.objects.acount(), 1)
+        telemetry = await TelemetryLog.objects.aget(event_type="CODE_AUDIT")
+        self.assertIn("[REDACTED]", telemetry.payload["token"])
+        self.assertNotIn(self._SAMPLE_JWT, str(telemetry.payload))
+
+        # El hallazgo que el motor no creó lo crea el endpoint, saneado.
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(finding.severity, SecurityFinding.Severity.CRITICAL)
+        self.assertNotIn(self._SAMPLE_JWT, f"{finding.ai_diagnosis}{finding.remediation}")
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_cloud_audit_intent_uses_provider_and_simulated_flag(self, evaluate_mock):
+        evaluate_mock.return_value = self._audit_result(
+            decision="REQUIRE_MFA",
+            risk_score=50.0,
+            attack_detected=False,
+            attack_type=None,
+            ai_diagnosis="Postura con privilegios excesivos.",
+            remediation=None,
+        )
+        response = await self._post_chat(
+            AsyncClient(), {"message": "audita la postura de seguridad de AWS"}
+        )
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["intent"], "audit_cloud")
+        self.assertEqual(body["evaluation"]["decision"], "REQUIRE_MFA")
+        self.assertIn("postura multi-nube", body["reply"])
+
+        event_type, engine_payload = evaluate_mock.await_args.args
+        self.assertEqual(event_type, "CLOUD_AUDIT")
+        self.assertEqual(engine_payload["provider"], "AWS")
+        self.assertIs(engine_payload["simulated"], True)  # default del chat
+        self.assertIsNone(engine_payload["profile"])  # nunca se acepta por chat
+
+        telemetry = await TelemetryLog.objects.aget(event_type="CLOUD_AUDIT")
+        self.assertEqual(telemetry.payload["provider"], "AWS")
+        self.assertIs(telemetry.payload["simulated"], True)
+        # Sin ataque no hay hallazgo (misma política que audit-cloud).
+        self.assertEqual(await SecurityFinding.objects.acount(), 0)
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_linux_audit_simulated_runs_without_credentials(self, evaluate_mock):
+        evaluate_mock.return_value = self._audit_result(
+            attack_type="LINUX_SSH_ROOT_LOGIN",
+            ai_diagnosis="sshd permite root con contraseña.",
+            remediation="PermitRootLogin no y PasswordAuthentication no.",
+        )
+        response = await self._post_chat(
+            AsyncClient(), {"message": "puedes auditar el servidor linux?"}
+        )
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["intent"], "audit_linux")
+        self.assertEqual(body["evaluation"]["decision"], "BLOCK_AND_REVOKE")
+
+        event_type, engine_payload = evaluate_mock.await_args.args
+        self.assertEqual(event_type, "LINUX_AUDIT")
+        self.assertIs(engine_payload["simulated"], True)
+        self.assertNotIn("password", engine_payload)  # jamás por el chat
+        self.assertNotIn("host", engine_payload)
+
+        telemetry = await TelemetryLog.objects.aget(event_type="LINUX_AUDIT")
+        self.assertIs(telemetry.payload["simulated"], True)
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(finding.attack_type, "LINUX_SSH_ROOT_LOGIN")
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_linux_real_mode_guides_to_dedicated_endpoint(self, evaluate_mock):
+        response = await self._post_chat(
+            AsyncClient(),
+            {"message": "audita el servidor linux en producción", "simulated": False},
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["intent"], "audit_linux")
+        # Sin auditoría ejecutada no hay evaluación ni telemetría.
+        self.assertIsNone(body["evaluation"])
+        self.assertIn("/api/iam/audit-linux", body["reply"])
+        self.assertIn("jamás acepta contraseñas", body["reply"])
+        evaluate_mock.assert_not_awaited()
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_authenticated_user_is_linked_to_chat_audit(self, evaluate_mock):
+        evaluate_mock.return_value = self._audit_result()
+        user = await _create_user("chatuser", "ChatPass!")
+        token = create_access_token(user)
+        message = f"revisa este token: {self._SAMPLE_JWT}"
+        response = await self._post_chat(
+            AsyncClient(),
+            {"message": message},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        telemetry = await TelemetryLog.objects.aget(event_type="CODE_AUDIT")
+        self.assertEqual(telemetry.user_id, user.pk)
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(finding.user_id, user.pk)
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_password_literal_is_never_persisted_nor_echoed(self, evaluate_mock):
+        secret = "Sup3rSecretDoNotStore"
+        message = (
+            "audita este codigo:\n"
+            f'DB_PASSWORD = "{secret}"\n'
+            "print(DB_PASSWORD)"
+        )
+        # El motor cita el secreto en sus textos (eco realista del LLM).
+        evaluate_mock.return_value = self._audit_result(
+            attack_type="CODE_HARDCODED_SECRET",
+            ai_diagnosis=f"El código expone la contraseña {secret} en línea 2.",
+            remediation=f"Rota {secret} y cárgala desde el entorno.",
+        )
+        response = await self._post_chat(AsyncClient(), {"message": message})
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body_text = response.content.decode()
+        self.assertIn("[REDACTED]", body_text)
+        self.assertNotIn(secret, body_text)
+
+        event_type, engine_payload = evaluate_mock.await_args.args
+        self.assertEqual(event_type, "AUDIT_CODE")
+        # El motor recibe el mensaje crudo para auditarlo de verdad...
+        self.assertIn(secret, engine_payload["code_snippet"])
+        # ...pero la copia persistida queda redactada.
+        telemetry = await TelemetryLog.objects.aget(event_type="CODE_AUDIT")
+        self.assertIn("[REDACTED]", telemetry.payload["code_snippet"])
+        self.assertNotIn(secret, str(telemetry.payload))
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertIn("[REDACTED]", finding.ai_diagnosis)
+        self.assertNotIn(secret, f"{finding.ai_diagnosis}{finding.remediation}")
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_multiline_remediation_survives_in_reply_and_finding(self, evaluate_mock):
+        evaluate_mock.return_value = self._audit_result(
+            remediation=_MULTILINE_REMEDIATION
+        )
+        message = f"revisa este jwt: {self._SAMPLE_JWT}"
+        response = await self._post_chat(AsyncClient(), {"message": message})
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        # La remediación viaja íntegra en la respuesta del copiloto.
+        self.assertIn(_MULTILINE_REMEDIATION, body["reply"])
+        self.assertEqual(body["evaluation"]["remediation"], _MULTILINE_REMEDIATION)
+        telemetry = await TelemetryLog.objects.aget(event_type="CODE_AUDIT")
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(finding.remediation, _MULTILINE_REMEDIATION)
+
+    @patch("iam.routers.chat.evaluate_chat_copilot", new_callable=AsyncMock)
+    async def test_engine_chat_reply_and_evaluation_are_preferred(self, chat_mock):
+        chat_mock.return_value = {
+            "decision": "ALLOW",
+            "risk_score": 5.0,
+            "attack_detected": False,
+            "attack_type": None,
+            "ai_diagnosis": "Mensaje benigno; sin acciones requeridas.",
+            "remediation": None,
+            "alert_dispatched": False,
+            "chat_reply": "¡Hola! Soy Hermes, tu copiloto de seguridad.",
+            "chat_intent": "chat",
+            "engine_invoked": True,
+            "persisted_by_engine": False,
+        }
+        response = await self._post_chat(
+            AsyncClient(), {"message": "hola, ¿me ayudas con la postura de hoy?"}
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["reply"], "¡Hola! Soy Hermes, tu copiloto de seguridad.")
+        self.assertEqual(body["intent"], "chat")
+        self.assertEqual(body["evaluation"]["decision"], "ALLOW")
+        self.assertEqual(body["evaluation"]["ai_diagnosis"], "Mensaje benigno; sin acciones requeridas.")
+        chat_mock.assert_awaited_once()
+        # evaluate_chat_copilot(payload): el evento CHAT_COPILOT es constante
+        # interna del engine_client, así que el mock recibe solo el payload.
+        chat_payload = chat_mock.await_args.args[0]
+        self.assertEqual(chat_payload["intent"], "chat")
+        self.assertIs(chat_payload["simulated"], True)
+        self.assertEqual(chat_payload["message"], "hola, ¿me ayudas con la postura de hoy?")
+        self.assertIsNone(chat_payload["user_id"])  # anónimo: sin Bearer
+        # Conversación simple: nada se persiste.
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    @patch("iam.routers.chat.evaluate_iam_event_safe", new_callable=AsyncMock)
+    @patch("iam.routers.chat.evaluate_chat_copilot", new_callable=AsyncMock)
+    async def test_engine_owned_turn_does_not_duplicate_audit(
+        self, chat_mock, evaluate_mock
+    ):
+        """Con el motor real de CHAT_COPILOT, iam expone su resultado sin re-ejecutar."""
+        chat_mock.return_value = {
+            "decision": "REQUIRE_MFA",
+            "risk_score": 40.0,
+            "attack_detected": False,
+            "attack_type": None,
+            "ai_diagnosis": "El usuario pide revisar su nube; plan CLOUD_AUDIT listo.",
+            "remediation": None,
+            "alert_dispatched": False,
+            "chat_reply": None,
+            "chat_intent": "audit_cloud",
+            "engine_invoked": True,
+            "persisted_by_engine": True,
+        }
+        response = await self._post_chat(AsyncClient(), {"message": "hola"})
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        # La intención del motor gana sobre la heurística local ("hola"->chat).
+        self.assertEqual(body["intent"], "audit_cloud")
+        self.assertEqual(body["evaluation"]["decision"], "REQUIRE_MFA")
+        self.assertIn("revisar su nube", body["reply"])
+
+        # El motor ya clasificó, ejecutó y persistió: iam NO duplica.
+        chat_mock.assert_awaited_once()
+        evaluate_mock.assert_not_awaited()
         self.assertEqual(await TelemetryLog.objects.acount(), 0)
 
 

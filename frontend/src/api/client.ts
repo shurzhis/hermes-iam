@@ -1,27 +1,60 @@
 /**
  * Cliente HTTP tipado hacia la API Hermes-IAM.
  *
- * Contrato: http://localhost:8000/api/iam
- *  - Superficie idéntica a `backend/hermes_cli.py`.
- *  - Formas de respuesta según CONTRACTS.md (`src/api/types.ts`).
+ * Rutas RELATIVAS servidas por el proxy de Vite (vite.config.ts →
+ * http://127.0.0.1:8000), lo que evita CORS por completo y permite enviar
+ * cabeceras propias que el middleware CORS del backend no lista
+ * (p. ej. `X-Forwarded-For` para la IP simulada del login).
+ *
+ * Espejo exacto del montaje real (backend/core/urls.py + backend/iam/api.py):
+ *  - POST /login                      · raíz, LoginIn {username, password}
+ *  - GET  /honeypot/admin-keys        · raíz, señuelo: SIEMPRE responde 403
+ *  - GET  /api/iam/telemetry          · alias del radar; Bearer requerido
+ *  - POST /api/iam/audit-code        · code | jwt | url | contenido
+ *  - POST /api/iam/audit-cloud       · provider/profile/simulated
+ *  - POST /api/iam/audit-linux        · host/port/username/password/simulated
+ *  - POST /chat                       · copiloto conversacional (alias
+ *                                       /api/iam/chat; ChatOut en types.ts)
+ *  - POST /audit-api                  · sondeo de endpoints HTTP (router
+ *                                       aún no desplegado: la consola
+ *                                       reintenta vía /chat si responde
+ *                                       404/405/501)
  *
  * Reglas de la skill react-purple-telemetry:
- *  - El JWT NO se persiste aquí: llega por parámetro (guárdalo en `useState`).
- *  - El radar llamará `getTelemetry` cada 3 s usando `signal` para la
+ *  - El JWT NO se persiste: llega por parámetro y se guarda en `useState`.
+ *  - El radar llama `getTelemetry` cada 3 s usando `signal` para la
  *    limpieza en `useEffect`.
  */
 import type {
+  AuditApiPayload,
+  AuditApiResponse,
   AuditCloudPayload,
   AuditCodePayload,
   AuditLinuxPayload,
-  AuditResponse,
-  HoneypotKeysResponse,
+  ChatPayload,
+  ChatResponse,
+  HermesEvaluation,
   LoginPayload,
   LoginResponse,
   TelemetryResponse,
 } from './types'
 
-export const HERMES_API_BASE_URL = 'http://localhost:8000/api/iam'
+/** Honeytoken canario por defecto del señuelo (HONEYPOT_CANARY_TOKEN). */
+export const HONEYTOKEN_CANARY = 'htk_live_aws_root_9f8a7b6c5d4e'
+
+/** Estado HTTP que indica que POST /chat aún no existe en el backend. */
+export const CHAT_UNAVAILABLE_STATUSES: ReadonlySet<number> = new Set([404, 405, 501])
+
+const ENDPOINTS = {
+  login: '/login',
+  honeypot: '/honeypot/admin-keys',
+  telemetry: '/api/iam/telemetry',
+  auditCode: '/api/iam/audit-code',
+  auditCloud: '/api/iam/audit-cloud',
+  auditLinux: '/api/iam/audit-linux',
+  auditApi: '/audit-api',
+  chat: '/chat',
+} as const
 
 /** Opciones comunes de cada llamada HTTP. */
 export interface RequestOptions {
@@ -29,6 +62,14 @@ export interface RequestOptions {
   token?: string | null
   /** Señal de cancelación para el polling del radar en `useEffect`. */
   signal?: AbortSignal
+  /**
+   * IP simulada de origen: viaja como `X-Forwarded-For`, que es justo la
+   * cabecera que `iam/utils.client_ip` lee (primer salto). Si se omite,
+   * el backend usa la IP real de la conexión.
+   */
+  simulatedIp?: string | null
+  /** Honeytoken canario del señuelo: viaja como `X-Api-Key`. */
+  canaryToken?: string | null
 }
 
 /** Fallo tipado: HTTP != 2xx (status real) o backend inalcanzable (status 0). */
@@ -44,10 +85,33 @@ export class HermesApiError extends Error {
   }
 }
 
+/**
+ * `detail` legible del cuerpo de error de django-ninja:
+ * string (`{"detail": "…"}`) o lista de validación 422
+ * (`{"detail": [{msg: "…"}, …]}`).
+ */
+function extractDetail(payload: unknown): string | undefined {
+  if (typeof payload !== 'object' || payload === null || !('detail' in payload)) {
+    return undefined
+  }
+  const detail = (payload as { detail: unknown }).detail
+  if (typeof detail === 'string') return detail
+  if (Array.isArray(detail)) {
+    const messages = detail.map((item) => {
+      if (typeof item === 'object' && item !== null && 'msg' in item) {
+        return String((item as { msg: unknown }).msg)
+      }
+      return JSON.stringify(item)
+    })
+    return messages.join(' · ')
+  }
+  return undefined
+}
+
 /** Mensaje legible para cualquier fallo de `hermesApi`. */
 export function toApiErrorMessage(error: unknown): string {
   if (error instanceof HermesApiError) return error.message
-  return 'Error inesperado al contactar con Hermes-IAM'
+  return 'error inesperado al contactar con hermes-iam'
 }
 
 type Method = 'GET' | 'POST'
@@ -60,18 +124,22 @@ async function request<T>(
 ): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' }
   if (options.token) headers.Authorization = `Bearer ${options.token}`
+  if (options.canaryToken) headers['X-Api-Key'] = options.canaryToken
+  if (options.simulatedIp && options.simulatedIp.trim().length > 0) {
+    headers['X-Forwarded-For'] = options.simulatedIp.trim()
+  }
   if (body !== undefined) headers['Content-Type'] = 'application/json'
 
   let response: Response
   try {
-    response = await fetch(`${HERMES_API_BASE_URL}${path}`, {
+    response = await fetch(path, {
       method,
       headers,
       body: body === undefined ? null : JSON.stringify(body),
       signal: options.signal,
     })
   } catch (cause) {
-    throw new HermesApiError(`Hermes-IAM inalcanzable (${method} ${path})`, 0, null, { cause })
+    throw new HermesApiError(`hermes-iam inalcanzable (${method} ${path})`, 0, null, { cause })
   }
 
   const text = await response.text()
@@ -85,12 +153,8 @@ async function request<T>(
   }
 
   if (!response.ok) {
-    const detail =
-      typeof payload === 'object' && payload !== null && 'detail' in payload
-        ? String((payload as { detail: unknown }).detail)
-        : undefined
     throw new HermesApiError(
-      detail ?? `HTTP ${response.status} en ${method} ${path}`,
+      extractDetail(payload) ?? `HTTP ${response.status} en ${method} ${path}`,
       response.status,
       payload,
     )
@@ -99,46 +163,77 @@ async function request<T>(
   return payload as T
 }
 
-/** Superficie HTTP de `/api/iam` (espejo de `backend/hermes_cli.py`). */
+/** Superficie HTTP de la API (espejo de backend/iam/api.py). */
 export const hermesApi = {
-  /** POST /login — evaluación LOGIN con IP/UA simulados. */
+  /**
+   * POST /login — LoginIn {username, password}.
+   * La IP simulada viaja como X-Forwarded-For; la respuesta 200 trae el
+   * JWT en `access_token` (202 = REQUIRE_MFA, sin token).
+   */
   login(payload: LoginPayload, options: RequestOptions = {}): Promise<LoginResponse> {
-    return request('POST', '/login', payload, options)
-  },
-
-  /** GET /honeypot/admin-keys — dispara el evento HONEYPOT (botón rojo). */
-  getHoneypotKeys(options: RequestOptions = {}): Promise<HoneypotKeysResponse> {
-    return request('GET', '/honeypot/admin-keys', undefined, options)
-  },
-
-  /** POST /audit-code — código, JWT (eyJ…) o URL (http…/https…). */
-  auditCode(payload: AuditCodePayload, options: RequestOptions = {}): Promise<AuditResponse> {
-    return request('POST', '/audit-code', payload, options)
+    return request('POST', ENDPOINTS.login, payload, options)
   },
 
   /**
-   * POST /audit-cloud — postura IAM multi-nube (ALL/AWS/AZURE/GCP).
-   * Perfil/cuenta opcional + modo simulado; el JWT actual del useState
-   * se envía como `Authorization: Bearer …`.
+   * GET /honeypot/admin-keys — señuelo Purple Team.
+   * Responde 403 SIEMPRE (antes registra telemetría + hallazgo), por lo
+   * que esta promesa NUNCA resuelve: el llamador captura el 403 esperado.
+   * Sin Bearer: simula al atacante usando la llave canaria exfiltrada.
    */
-  auditCloud(payload: AuditCloudPayload, options: RequestOptions = {}): Promise<AuditResponse> {
-    return request('POST', '/audit-cloud', payload, options)
+  getHoneypotKeys(options: RequestOptions = {}): Promise<never> {
+    return request('GET', ENDPOINTS.honeypot, undefined, options) as Promise<never>
+  },
+
+  /** POST /api/iam/audit-code — auditoría de código, JWT (eyJ…) o URL. */
+  auditCode(payload: AuditCodePayload, options: RequestOptions = {}): Promise<HermesEvaluation> {
+    return request('POST', ENDPOINTS.auditCode, payload, options)
+  },
+
+  /** POST /api/iam/audit-cloud — postura IAM multi-nube (ALL/AWS/AZURE/GCP). */
+  auditCloud(payload: AuditCloudPayload, options: RequestOptions = {}): Promise<HermesEvaluation> {
+    return request('POST', ENDPOINTS.auditCloud, payload, options)
   },
 
   /**
-   * POST /audit-linux — postura de identidades de un host Linux vía SSH.
-   * La credencial viaja solo en el cuerpo de esta petición; el JWT actual
-   * se envía como `Authorization: Bearer …`.
+   * POST /api/iam/audit-linux — identidades de un host Linux vía SSH.
+   * La contraseña vive solo en el cuerpo de esta petición en memoria.
    */
-  auditLinux(
-    payload: AuditLinuxPayload,
-    options: RequestOptions = {},
-  ): Promise<AuditResponse> {
-    return request('POST', '/audit-linux', payload, options)
+  auditLinux(payload: AuditLinuxPayload, options: RequestOptions = {}): Promise<HermesEvaluation> {
+    return request('POST', ENDPOINTS.auditLinux, payload, options)
   },
 
-  /** GET /telemetry — incidentes para el radar (polling cada 3 s). */
-  getTelemetry(options: RequestOptions = {}): Promise<TelemetryResponse> {
-    return request('GET', '/telemetry', undefined, options)
+  /** GET /api/iam/telemetry — incidentes del radar (polling cada 3 s). */
+  getTelemetry(limit: number, options: RequestOptions = {}): Promise<TelemetryResponse> {
+    return request(
+      'GET',
+      `${ENDPOINTS.telemetry}?limit=${encodeURIComponent(String(limit))}`,
+      undefined,
+      options,
+    )
+  },
+
+  /**
+   * POST /audit-api — sondeo dinámico de un endpoint HTTP.
+   *
+   * Contrato propuesto en src/api/types.ts: {method, url, token?} → el
+   * backend-iam montará el router con el contrato de 7 llaves (o la
+   * forma {reply, evaluation} del copiloto; la consola normaliza ambas).
+   * Mientras no exista (404/405/501), la consola reintenta la orden vía
+   * POST /chat, que hoy resuelve la auditoría de URLs con audit-code.
+   */
+  auditApi(payload: AuditApiPayload, options: RequestOptions = {}): Promise<AuditApiResponse> {
+    return request('POST', ENDPOINTS.auditApi, payload, options)
+  },
+
+  /**
+   * POST /chat — consola conversacional con Hermes.
+   * Real: backend/iam/routers/chat.py (alias /api/iam/chat). ChatIn
+   * {message, simulated} → ChatOut {reply, intent, evaluation} donde
+   * evaluation es el contrato de 7 llaves o null (chat simple). Bearer
+   * opcional. Si el endpoint responde 404/405/501 (backend sin el router
+   * desplegado), la consola enruta localmente (src/chat/intent.ts).
+   */
+  chat(payload: ChatPayload, options: RequestOptions = {}): Promise<ChatResponse> {
+    return request('POST', ENDPOINTS.chat, payload, options)
   },
 }

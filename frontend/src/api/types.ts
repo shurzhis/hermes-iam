@@ -1,10 +1,12 @@
 /**
  * Tipos del contrato Hermes-IAM.
  *
- * Fuente de verdad:
- *  - CONTRACTS.md: salida exacta de `evaluate_iam_event` (hermes_engine/graph.py).
- *  - backend/hermes_cli.py: superficie HTTP de http://localhost:8000/api/iam.
- *  - Skill react-purple-telemetry: endpoints de los paneles y polling.
+ * Fuente de verdad (solo lectura del backend):
+ *  - CONTRACTS.md: salida exacta de `evaluate_iam_event` (7 llaves,
+ *    `hermes_engine/graph.py`) — NO MODIFICAR LLAVES.
+ *  - backend/iam/schemas.py: LoginIn/LoginOut, AuditCodeIn, AuditCloudIn,
+ *    AuditLinuxIn, TelemetryListOut/TelemetryOut (django-ninja).
+ *  - Skill react-purple-telemetry: el JWT vive SOLO en `useState`.
  */
 
 /* ---------- Contrato interno (CONTRACTS.md) ---------- */
@@ -33,115 +35,151 @@ export interface HermesEvaluation {
   alert_dispatched: boolean
 }
 
-/* ---------- Cargas útiles de los endpoints ---------- */
+/* ---------- POST /login (LoginIn / LoginOut) ---------- */
 
-/** POST /login */
+/** LoginIn: solo username/password; la IP se simula vía cabecera. */
 export interface LoginPayload {
   username: string
   password: string
-  simulated_ip: string
-  simulated_ua: string
 }
 
-/** POST /audit-code: snippet de código, JWT (eyJ…) o URL (http…/https…). */
-export interface AuditCodePayload {
-  code_snippet: string
+/**
+ * LoginOut (200) — el JWT viaja en `access_token`.
+ * El 202 (REQUIRE_MFA) y los 401/403 llegan como error HTTP con
+ * `{detail, decision?, risk_score?}` en el cuerpo.
+ */
+export interface LoginResponse {
+  /** JWT HS256 (sub, username, mfa_enabled, iat, exp 15 min, jti). Solo useState. */
+  access_token?: string | null
+  token_type?: string
+  expires_in?: number | null
+  decision?: string
+  risk_score?: number
+  mfa_required?: boolean
+  detail?: string | null
 }
+
+/* ---------- POST /api/iam/audit-code (AuditCodeIn) ---------- */
+
+/** Auditor de código / JWT / URL: se rellena el campo correspondiente. */
+export interface AuditCodePayload {
+  code?: string | null
+  jwt?: string | null
+  url?: string | null
+  contenido?: string | null
+}
+
+/* ---------- POST /api/iam/audit-cloud (AuditCloudIn) ---------- */
 
 export type CloudProvider = 'ALL' | 'AWS' | 'AZURE' | 'GCP'
 
-/**
- * POST /audit-cloud — auditoría IAM multi-nube.
- *
- * Espeja el esquema `AuditCloudIn` del backend: `profile` es el
- * identificador OPCIONAL (null si se deja vacío) del perfil/cuenta según
- * el proveedor: named profile de AWS, cuenta/suscripción de Azure o
- * proyecto de GCP. En modo `simulated` el backend audita sin credenciales
- * reales del proveedor.
- */
 export interface AuditCloudPayload {
   provider: CloudProvider
+  /** Perfil/cuenta opcional; `null` si no se indica. */
   profile: string | null
   simulated: boolean
 }
 
-/**
- * POST /audit-linux — credenciales SSH del host objetivo.
- *
- * Regla de la skill react-purple-telemetry: `password` vive EXCLUSIVAMENTE
- * en `useState` durante la vida del formulario (nunca localStorage ni
- * sessionStorage) y el componente lo limpia tras cada envío.
- */
+/* ---------- POST /api/iam/audit-linux (AuditLinuxIn) ---------- */
+
 export interface AuditLinuxPayload {
   host: string
-  /** Puerto SSH; 22 por defecto en el formulario. */
+  /** Puerto SSH; 22 por defecto. */
   port: number
   username: string
+  /**
+   * Credencial temporal: existe SOLO en memoria durante la petición
+   * (nunca localStorage/sessionStorage — skill react-purple-telemetry).
+   */
   password: string
-  /** Modo simulado: el backend audita sin abrir una conexión SSH real. */
   simulated: boolean
 }
 
-/* ---------- Hallazgos (forma consumida por backend/hermes_cli.py) ---------- */
+/* ---------- GET /api/iam/telemetry (TelemetryListOut) ---------- */
 
-export interface AuditFinding {
-  severity: string
-  issue?: string
-  rule?: string
-  resource?: string
-  platform?: string
-  detail?: string
-  message?: string
-}
-
-/* ---------- Respuestas ---------- */
-
-/**
- * Respuesta genérica de auditoría: el backend combina sus hallazgos con la
- * evaluación de Hermes (HermesEvaluation). Los campos de contrato llegan
- * como parcial hasta que el backend-iam implemente las vistas.
- */
-export interface AuditResponse extends Partial<HermesEvaluation> {
-  findings?: AuditFinding[]
-  total_issues?: number
-  provider?: string
-}
-
-/** POST /login: evaluación LOGIN + JWT emitido por el backend. */
-export interface LoginResponse extends Partial<HermesEvaluation> {
-  /**
-   * JWT que el frontend guarda SOLO en `useState`
-   * (nunca localStorage/sessionStorage — skill react-purple-telemetry).
-   */
-  token?: string
-  detail?: string
-}
-
-/** GET /honeypot/admin-keys: llaves señuelo + evaluación del evento HONEYPOT. */
-export interface HoneypotKeysResponse extends Partial<HermesEvaluation> {
-  [key: string]: unknown
-}
-
-/* ---------- Telemetría (radar) ---------- */
-
-export interface TelemetryIncident {
+/** TelemetryOut: un evento IAM evaluado por el motor. */
+export interface TelemetryItem {
   id: number
+  event_type: string
+  decision: string
+  risk_score: number
+  attack_detected: boolean
+  source_ip: string | null
+  user_agent: string
+  payload: Record<string, unknown>
   timestamp: string
-  severity: string
-  attack_type: string | null
-  source_ip: string
-  alert_dispatched: boolean
-  ai_diagnosis: string
+  username?: string | null
   /**
-   * Parche/remediación del incidente (SecurityFinding.remediation en el
-   * backend): código corregido, guía JWT o configuración cloud/Linux.
-   * Opcional: el radar lo muestra en los detalles del incidente con
-   * botón "Copiar parche".
+   * Parche/remediación del hallazgo más reciente del evento: se muestra
+   * en el radar dentro del incidente expandido con botón "Copiar parche".
    */
   remediation?: string | null
 }
 
-/** GET /telemetry — el radar consulta esto cada 3 segundos. */
 export interface TelemetryResponse {
-  incidents: TelemetryIncident[]
+  count: number
+  items: TelemetryItem[]
+}
+
+/* ---------- POST /chat (consola conversacional) ---------- */
+
+/**
+ * POST /chat (alias /api/iam/chat) — ChatIn (backend/iam/schemas.py).
+ * `simulated` es opcional y true por defecto: las auditorías lanzadas
+ * desde el chat jamás tocan infraestructura real.
+ */
+export interface ChatPayload {
+  message: string
+  simulated?: boolean
+}
+
+/**
+ * Respuesta de POST /chat — ChatOut (backend/iam/schemas.py).
+ *
+ *  - `reply`: respuesta natural de Hermes para el turno (siempre presente).
+ *  - `intent`: intención resuelta: "chat" | "audit_code" | "audit_cloud"
+ *    | "audit_linux".
+ *  - `evaluation`: contrato de 7 llaves de CONTRACTS.md cuando el turno
+ *    produjo una evaluación con contenido (auditoría ejecutada desde el
+ *    chat o análisis CHAT_COPILOT del motor); `null` en conversación
+ *    simple.
+ *
+ * El Bearer JWT es OPCIONAL: sin cabecera el chat es anónimo; con una
+ * cabecera inválida el backend responde 401.
+ */
+export interface ChatResponse {
+  reply: string
+  intent: string
+  evaluation: Partial<HermesEvaluation> | null
+}
+
+/* ---------- POST /audit-api (sondeo de endpoints HTTP) ---------- */
+
+/**
+ * POST /audit-api — auditoría dinámica de un endpoint.
+ *
+ * Contrato propuesto desde el frontend (backend-iam montará el router):
+ * el verbo y la URL del endpoint objetivo más un bearer OPCIONAL con el
+ * que Hermes debe sondearlo. El bearer vive solo en el cuerpo de esta
+ * petición en memoria (nunca en storage — skill react-purple-telemetry).
+ */
+export interface AuditApiPayload {
+  /** Verbo HTTP del endpoint objetivo: GET/POST/PUT/DELETE/PATCH. */
+  method: string
+  /** URL absoluta http(s):// del endpoint objetivo. */
+  url: string
+  /** Bearer opcional para el sondeo; `null` = sondeo anónimo. */
+  token?: string | null
+}
+
+/**
+ * Respuesta de POST /audit-api — tolerante a las dos formas plausibles
+ * mientras el backend fija el esquema definitivo:
+ *  - contrato plano de 7 llaves (como AuditCodeOut/AuditCloudOut/…);
+ *  - {reply, evaluation} anidado (como ChatOut del copiloto).
+ * La consola normaliza cualquiera de las dos antes de renderizar.
+ */
+export interface AuditApiResponse extends Partial<HermesEvaluation> {
+  reply?: string
+  evaluation?: Partial<HermesEvaluation> | null
 }

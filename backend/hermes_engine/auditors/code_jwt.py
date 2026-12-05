@@ -22,6 +22,13 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import jwt
 
+from hermes_engine.owasp import (
+    owasp_diagnosis,
+    owasp_query,
+    owasp_remediation,
+    search_owasp_context,
+)
+
 logger = logging.getLogger(__name__)
 
 RULES_PATH = Path(__file__).resolve().parents[1] / "rules" / "iam_appsec_rules.yaml"
@@ -283,6 +290,33 @@ def build_code_remediation(findings: list[AuditFinding]) -> str:
         + "\n\n"
         + "\n\n".join(artifacts)
     )
+
+
+async def build_code_owasp_enrichment(
+    finding: AuditFinding,
+    *,
+    search_context: Any = None,
+) -> tuple[str, str]:
+    """Consulta dos guías para el hallazgo principal sin alterar su esquema."""
+    search = search_context or search_owasp_context
+    try:
+        chunks = await search(
+            owasp_query(
+                finding["attack_type"],
+                finding["message"],
+                finding["remediation"],
+            ),
+            top_k=2,
+        )
+    except Exception:
+        logger.warning(
+            "Falló la recuperación OWASP para %s; se usará la referencia local.",
+            finding["attack_type"],
+            exc_info=True,
+        )
+        chunks = []
+    attack_type = finding["attack_type"]
+    return owasp_diagnosis(attack_type, chunks), owasp_remediation(attack_type, chunks)
 
 
 def _deduplicate(findings: list[AuditFinding]) -> list[AuditFinding]:
@@ -855,4 +889,9 @@ async def audit_code(
     return _deduplicate(findings)
 
 
-__all__ = ["AuditFinding", "audit_code", "build_code_remediation"]
+__all__ = [
+    "AuditFinding",
+    "audit_code",
+    "build_code_owasp_enrichment",
+    "build_code_remediation",
+]

@@ -61,6 +61,18 @@ EVENT_AWS_AUDIT = "AWS_AUDIT"
 EVENT_CLOUD_AUDIT = "CLOUD_AUDIT"
 EVENT_LINUX_AUDIT = "LINUX_AUDIT"
 
+# Evento del copiloto conversacional (POST /api/iam/chat, alias /chat). El
+# motor decide si lo soporta: si aún no está implementado responde con el
+# resultado genérico "flujo no implementado", que sigue cumpliendo el
+# contrato, y el endpoint degrada a su copiloto local determinista.
+EVENT_CHAT_COPILOT = "CHAT_COPILOT"
+
+#: Claves conversacionales opcionales que el motor puede añadir al contrato
+#: (``reply`` e ``intent``). El contrato exige las 7 claves; estas extras no
+#: son obligatorias, pero si aparecen el copiloto de ``iam`` las aprovecha.
+_CHAT_REPLY_KEYS = ("reply", "chat_reply", "ai_reply", "answer")
+_CHAT_INTENT_KEYS = ("intent", "chat_intent", "detected_intent")
+
 DECISION_ALLOW = "ALLOW"
 DECISION_REQUIRE_MFA = "REQUIRE_MFA"
 DECISION_BLOCK_AND_REVOKE = "BLOCK_AND_REVOKE"
@@ -129,6 +141,17 @@ def _normalize_result(raw: Any) -> dict[str, Any] | None:
         "remediation": str(remediation) if remediation is not None else None,
         "alert_dispatched": bool(raw.get("alert_dispatched", False)),
     }
+
+
+def _extract_chat_extra(raw: Any, keys: tuple[str, ...]) -> str | None:
+    """Extrae una clave conversacional opcional del resultado crudo del motor."""
+    if not isinstance(raw, dict):
+        return None
+    for key in keys:
+        value = raw.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
 
 
 def severity_from_risk(risk_score: float) -> str:
@@ -387,6 +410,75 @@ async def evaluate_iam_event_safe(
     return {**result, "engine_invoked": False, "persisted_by_engine": False}
 
 
+async def evaluate_chat_copilot(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Evaluación del copiloto de chat (``CHAT_COPILOT``). NUNCA lanza excepciones.
+
+    Como ``evaluate_iam_event_safe`` pero SIN persistir jamás desde ``iam``:
+    la telemetría/hallazgos del evento de chat son decisión exclusiva del
+    motor; ``iam`` registra telemetría únicamente cuando el copiloto ejecuta
+    una auditoría (CODE_AUDIT / CLOUD_AUDIT / LINUX_AUDIT), con la misma
+    política de correlación que los endpoints dedicados.
+
+    Además de las 7 claves del contrato (+ ``engine_invoked`` y
+    ``persisted_by_engine``), extrae las claves conversacionales opcionales
+    que el motor puede añadir al resultado y las expone como:
+
+    - ``chat_reply``:  respuesta natural del LLM (``None`` si no la aporta);
+    - ``chat_intent``: intención detectada por el motor (``None`` ídem).
+
+    Si el motor no está disponible, falla o devuelve un resultado que no
+    cumple el contrato, se degrada al fallback heurístico con ambas claves
+    en ``None``.
+    """
+    fn = _load_engine()
+    if fn is not None:
+        try:
+            raw = await asyncio.wait_for(
+                fn(EVENT_CHAT_COPILOT, payload),
+                timeout=_EVAL_TIMEOUT_SECONDS,
+            )
+        except asyncio.TimeoutError:
+            logger.error(
+                "evaluate_iam_event excedió %.0fs (event_type=%s); se usa el fallback.",
+                _EVAL_TIMEOUT_SECONDS,
+                EVENT_CHAT_COPILOT,
+            )
+            raw = None
+        except Exception:
+            logger.exception(
+                "evaluate_iam_event falló (event_type=%s); se usa el fallback.",
+                EVENT_CHAT_COPILOT,
+            )
+            raw = None
+        result = _normalize_result(raw)
+        if result is not None:
+            return {
+                **result,
+                "chat_reply": _extract_chat_extra(raw, _CHAT_REPLY_KEYS),
+                "chat_intent": _extract_chat_extra(raw, _CHAT_INTENT_KEYS),
+                "engine_invoked": True,
+                "persisted_by_engine": True,
+            }
+        logger.warning(
+            "El motor devolvió un resultado que no cumple el contrato "
+            "(event_type=%s); se usa el fallback sin persistir.",
+            EVENT_CHAT_COPILOT,
+        )
+
+    # Motor no disponible: _load_engine ya registró el fallo de import la
+    # primera vez; aquí no se repite el aviso por cada request.
+
+    degraded = await _fallback_evaluate(EVENT_CHAT_COPILOT, payload)
+    return {
+        **degraded,
+        "chat_reply": None,
+        "chat_intent": None,
+        "engine_invoked": fn is not None,
+        "persisted_by_engine": False,
+    }
+
+
 def build_user_embedding(payload: dict[str, Any]) -> list[float] | None:
     """
     Construye el embedding de comportamiento de 8 dimensiones para
@@ -425,12 +517,14 @@ def build_user_embedding(payload: dict[str, Any]) -> list[float] | None:
 
 __all__ = [
     "EVENT_AWS_AUDIT",
+    "EVENT_CHAT_COPILOT",
     "EVENT_CLOUD_AUDIT",
     "EVENT_CODE_AUDIT",
     "EVENT_HONEYPOT",
     "EVENT_LINUX_AUDIT",
     "EVENT_LOGIN",
     "build_user_embedding",
+    "evaluate_chat_copilot",
     "evaluate_iam_event_safe",
     "severity_from_risk",
 ]

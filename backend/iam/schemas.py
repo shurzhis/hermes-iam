@@ -2,9 +2,10 @@
 
 from datetime import datetime
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from ninja import Field, Schema
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 
 
 class LoginIn(Schema):
@@ -45,6 +46,98 @@ class AuditCodeOut(Schema):
     ai_diagnosis: str
     remediation: str | None = None
     alert_dispatched: bool
+
+
+class AuditApiIn(Schema):
+    """Cuerpo de POST /audit-api (alias /api/iam/audit-api).
+
+    ``headers`` y ``body`` viajan al destino auditado tal cual (el probe es
+    real), pero jamás se persisten: la copia almacenada se redacta por
+    nombre de cabecera sensible y por literales antes de tocar la BD.
+    """
+
+    url: str = Field(
+        ...,
+        min_length=8,
+        max_length=2048,
+        description="URL http(s) absoluta del endpoint a auditar",
+    )
+    method: str = Field(
+        "GET",
+        max_length=16,
+        description=(
+            "Verbo HTTP del probe: GET, POST, PUT, PATCH, DELETE, HEAD u "
+            "OPTIONS (se normaliza a mayúsculas)."
+        ),
+    )
+    headers: dict[str, str] | None = Field(
+        None,
+        description="Cabeceras de la petición (p. ej. Authorization); máx. 30.",
+    )
+    body: str | None = Field(
+        None,
+        max_length=65536,
+        description="Cuerpo de la petición (texto crudo, no JSON obligatorio).",
+    )
+
+    @field_validator("url")
+    @classmethod
+    def _validate_http_url(cls, value: str) -> str:
+        url = value.strip()
+        parsed = urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise ValueError("url debe ser una URL http(s) absoluta con host.")
+        if parsed.username or parsed.password:
+            raise ValueError("url no puede llevar credenciales embebidas.")
+        return url
+
+    @field_validator("method")
+    @classmethod
+    def _validate_method(cls, value: str) -> str:
+        method = value.strip().upper()
+        if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"}:
+            raise ValueError("method debe ser un verbo HTTP estándar.")
+        return method
+
+    @field_validator("headers")
+    @classmethod
+    def _validate_headers(cls, value: dict[str, str] | None) -> dict[str, str] | None:
+        if value is None:
+            return None
+        if len(value) > 30:
+            raise ValueError("se admiten como máximo 30 cabeceras.")
+        for name, header_value in value.items():
+            if not name or len(name) > 128 or any(ch in name for ch in ":\r\n \t"):
+                raise ValueError(f"nombre de cabecera inválido: {name!r}.")
+            if len(header_value) > 8192 or any(ch in header_value for ch in "\r\n"):
+                raise ValueError(f"valor de cabecera inválido para {name!r}.")
+        return value
+
+
+class AuditApiOut(Schema):
+    """Contrato ``evaluate_iam_event`` + observaciones deterministas del probe."""
+
+    decision: str
+    risk_score: float
+    attack_detected: bool
+    attack_type: str | None = None
+    ai_diagnosis: str
+    remediation: str | None = None
+    alert_dispatched: bool
+    status_code: int | None = Field(
+        None,
+        description=(
+            "HTTP status observado en el destino; null si no se sondeó "
+            "(destino interno o inaccesible)."
+        ),
+    )
+    probe_findings: list[str] = Field(
+        default_factory=list,
+        description=(
+            "Observaciones del probe ejecutado por iam (CORS, cabeceras de "
+            "seguridad, redirecciones, errores verbosos)."
+        ),
+    )
 
 
 class AuditLinuxIn(Schema):
@@ -118,6 +211,43 @@ class TelemetryListOut(Schema):
     items: list[TelemetryOut]
 
 
+class ChatIn(Schema):
+    """Cuerpo de POST /api/iam/chat (alias /chat).
+
+    El chat NO es un canal seguro para secretos: cualquier contraseña o
+    token incluido en ``message`` se redacta antes de persistir telemetría
+    o hallazgos, y el mensaje crudo solo viaja (efímero) al motor.
+    """
+
+    message: str = Field(..., min_length=1, max_length=8000)
+    simulated: bool = True
+
+
+class ChatEvaluationOut(Schema):
+    """Contrato ``evaluate_iam_event`` de la evaluación asociada al turno."""
+
+    decision: str
+    risk_score: float
+    attack_detected: bool
+    attack_type: str | None = None
+    ai_diagnosis: str
+    remediation: str | None = None
+    alert_dispatched: bool
+
+
+class ChatOut(Schema):
+    """Respuesta del copiloto conversacional.
+
+    ``evaluation`` solo aparece cuando el turno produjo una evaluación con
+    contenido (una auditoría ejecutada desde el chat o el análisis del motor
+    sobre el mensaje); es ``null`` en conversación simple.
+    """
+
+    reply: str
+    intent: str
+    evaluation: ChatEvaluationOut | None = None
+
+
 __all__ = [
     "AuditCloudIn",
     "AuditCloudOut",
@@ -125,6 +255,9 @@ __all__ = [
     "AuditCodeOut",
     "AuditLinuxIn",
     "AuditLinuxOut",
+    "ChatEvaluationOut",
+    "ChatIn",
+    "ChatOut",
     "LoginIn",
     "LoginOut",
     "TelemetryListOut",
