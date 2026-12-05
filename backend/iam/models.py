@@ -13,9 +13,10 @@ persistir telemetría y hallazgos sin ambigüedad:
                              decisión resultante.
 - ``SecurityFinding``     : hallazgo de seguridad creado cuando el motor detecta
                              un ataque o una anomalía relevante.
-- ``OwaspKnowledgeChunk`` : fragmento de conocimiento OWASP (Top 10:2025 y
-                             Top 10 LLM 2026) con embedding determinista
-                             (pgvector, 384 dims) para búsqueda semántica.
+- ``OwaspKnowledgeChunk`` : fragmento de conocimiento de seguridad (OWASP
+                              Top 10:2025, Top 10 LLM 2026 y CISA KEV) con
+                              embedding determinista (pgvector, 384 dims)
+                              para búsqueda semántica.
 
 Todas las operaciones del ORM desde código ``async`` deben usar los métodos
 asíncronos: ``aget``, ``acreate``, ``aupdate``, ``afilter``, ``asave``.
@@ -28,6 +29,7 @@ from pgvector.django import HnswIndex, VectorField
 
 from iam.owasp import (
     OWASP_EMBEDDING_DIMENSIONS,
+    STANDARD_CISA_KEV,
     STANDARD_LLM_2026,
     STANDARD_WEB_2025,
 )
@@ -210,10 +212,13 @@ class SecurityFinding(models.Model):
 
 class OwaspKnowledgeChunk(models.Model):
     """
-    Fragmento de conocimiento OWASP indexado para búsqueda semántica (RAG).
+    Fragmento de conocimiento de seguridad indexado para búsqueda semántica
+    (RAG).
 
     Un registro por control del OWASP Top 10:2025 o del OWASP Top 10 for
-    LLM Applications 2026. El embedding se genera de forma **determinista**
+    LLM Applications 2026, o por vulnerabilidad explotada del catálogo CISA
+    KEV (``python manage.py sync_threat_intel`` / POST /threat-intel/sync).
+    El embedding se genera de forma **determinista**
     (``iam.owasp.build_text_embedding``, 384 dimensiones) para que el mismo
     contenido produzca siempre el mismo vector sin depender de LLMs ni
     redes; se siembra con ``python manage.py seed_owasp`` y se consulta con
@@ -221,10 +226,11 @@ class OwaspKnowledgeChunk(models.Model):
     """
 
     class Standard(models.TextChoices):
-        """Estándares OWASP indexados en la base de conocimiento."""
+        """Estándares de seguridad indexados en la base de conocimiento."""
 
         WEB_2025 = STANDARD_WEB_2025, STANDARD_WEB_2025
         LLM_2026 = STANDARD_LLM_2026, STANDARD_LLM_2026
+        CISA_KEV = STANDARD_CISA_KEV, STANDARD_CISA_KEV
 
     #: Código del control (clave natural, p. ej. ``A01:2025`` o ``LLM01:2026``).
     code = models.CharField(max_length=20, unique=True)

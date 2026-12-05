@@ -316,6 +316,26 @@ class VoiceTranscribeOut(Schema):
     text: str = Field(..., description="Transcripción del audio (language=es).")
 
 
+class ThreatIntelSyncOut(Schema):
+    """Respuesta de POST /threat-intel/sync (catálogo CISA KEV → pgvector).
+
+    ``cves`` son los identificadores indexados en esta pasada; la
+    sincronización es idempotente (``aupdate_or_create`` por CVE).
+    """
+
+    synced: int = Field(..., ge=0, description="Vulnerabilidades indexadas en total.")
+    created: int = Field(..., ge=0, description="Fragmentos creados en esta pasada.")
+    updated: int = Field(..., ge=0, description="Fragmentos actualizados (idempotencia).")
+    skipped: int = Field(0, ge=0, description="Entradas descartadas por CVE inválido.")
+    source: str = Field(..., description="URL pública del feed sincronizado.")
+    catalog_version: str | None = None
+    date_released: str | None = None
+    cves: list[str] = Field(
+        default_factory=list,
+        description="CVEs indexados (las últimas N por dateAdded).",
+    )
+
+
 __all__ = [
     "AuditApiIn",
     "AuditApiOut",
@@ -332,5 +352,6 @@ __all__ = [
     "LoginOut",
     "TelemetryListOut",
     "TelemetryOut",
+    "ThreatIntelSyncOut",
     "VoiceTranscribeOut",
 ]

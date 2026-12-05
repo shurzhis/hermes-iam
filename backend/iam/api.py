@@ -17,6 +17,9 @@ Montada en la raíz de ``core.urls``. Endpoints:
                               auditorías según la intención del mensaje.
 - POST /voice/transcribe    — voz a texto con Groq Whisper (también
                               /api/iam/voice/transcribe; audio efímero).
+- POST /threat-intel/sync    — indexa las últimas 30 vulnerabilidades
+                              explotadas del catálogo CISA KEV en la base
+                              de conocimiento pgvector (idempotente).
 
 
 Las respuestas de chat, las auditorías y el señuelo exponen siempre
@@ -41,6 +44,7 @@ from iam.routers import audit_linux as audit_linux_router
 from iam.routers import chat as chat_router
 from iam.routers import honeypot as honeypot_router
 from iam.routers import telemetry as telemetry_router
+from iam.routers import threat_intel as threat_intel_router
 from iam.routers import voice as voice_router
 
 api = NinjaAPI(
@@ -55,7 +59,8 @@ api = NinjaAPI(
 # Routers montados en la raíz: /login, /honeypot/admin-keys, /telemetry,
 # /audit-api (alias /api/iam/audit-api), /api/iam/audit-code,
 # /api/iam/audit-linux, /api/iam/audit-cloud, el copiloto /api/iam/chat
-# (alias /chat) y /voice/transcribe (alias /api/iam/voice/transcribe).
+# (alias /chat), /voice/transcribe (alias /api/iam/voice/transcribe) y
+# /threat-intel/sync.
 api.add_router("", auth_router.router)
 api.add_router("", honeypot_router.router)
 api.add_router("", telemetry_router.router)
@@ -65,5 +70,6 @@ api.add_router("", audit_linux_router.router)
 api.add_router("", audit_cloud_router.router)
 api.add_router("", chat_router.router)
 api.add_router("", voice_router.router)
+api.add_router("", threat_intel_router.router)
 
 __all__ = ["api"]

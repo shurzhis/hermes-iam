@@ -52,6 +52,10 @@ STANDARD_WEB_2025 = "OWASP Top 10:2025"
 #: Nombre oficial del estándar para aplicaciones LLM.
 STANDARD_LLM_2026 = "OWASP Top 10 for LLM Applications 2026"
 
+#: Estándar de las vulnerabilidades explotadas sincronizadas desde CISA KEV
+#: (``python manage.py sync_threat_intel`` / POST /threat-intel/sync).
+STANDARD_CISA_KEV = "CISA KEV"
+
 # ---------------------------------------------------------------------------
 # Generador determinista de embeddings de texto (384 dimensiones).
 # ---------------------------------------------------------------------------
@@ -503,6 +507,13 @@ OWASP_TOP_10_2025: tuple[OwaspChunkData, ...] = (
             "parametrized queries",
             "sqlmap",
             "semgrep rules",
+            # Vocabulario de código: los snippets auditados (Semgrep, chat,
+            # sync KEV) se escriben en código, no en prosa; estos tokens
+            # curados hacen que una consulta como "SELECT cursor.execute"
+            # colisione con este control en el vocabulario indexado.
+            "SELECT",
+            "cursor.execute",
+            "subprocess",
         ),
     },
     {
@@ -585,6 +596,10 @@ OWASP_TOP_10_2025: tuple[OwaspChunkData, ...] = (
             "rotar jwt",
             "jwt exp",
             "password policy",
+            # Vocabulario de código: un JWT pegado en un snippet o en el chat
+            # declara su cabecera tal cual; "alg: none" tokeniza a
+            # unigrama "alg" + bigrama "alg none" contra este control.
+            "alg: none",
         ),
     },
     {
@@ -1313,6 +1328,7 @@ __all__ = [
     "OWASP_KNOWLEDGE_DATASET",
     "OWASP_TOP_10_2025",
     "OWASP_TOP_10_LLM_2026",
+    "STANDARD_CISA_KEV",
     "STANDARD_LLM_2026",
     "STANDARD_WEB_2025",
     "EmbeddingSection",

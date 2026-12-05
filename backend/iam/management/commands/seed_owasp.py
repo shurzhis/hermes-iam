@@ -9,6 +9,15 @@ embeddings deterministas de 384 dimensiones generados con
 normalización del generador determinista del proyecto,
 ``hermes_engine.behavior``).
 
+El dataset incluye **palabras clave de código** — ``SELECT``,
+``cursor.execute``, ``subprocess`` (A05:2025 Injection) y ``alg: none``
+(A07:2025 Authentication Failures) — para que las consultas formuladas
+sobre snippets reales (un ``SELECT`` concatenado, un
+``cursor.execute(raw)`` o un JWT con ``alg: none`` pegado en el chat)
+colisionen con el control correcto en el vocabulario indexado del RAG
+(``iam.owasp.search_owasp_context`` restringe la consulta a ese
+vocabulario: sin estas keywords, esos tokens serían ruido eliminado).
+
 Ejecutarlo dos veces produce exactamente el mismo estado: cada control se
 crea la primera vez y se actualiza (mismo contenido, mismo embedding) en
 las siguientes.

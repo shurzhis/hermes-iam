@@ -23,6 +23,12 @@ Cubierto:
 - POST /voice/transcribe (alias /api/iam/voice/transcribe): Groq Whisper
   whisper-large-v3-turbo con language=es, bearer GROQ_API_KEY, audio
   efímero (nada en BD), validaciones 413/422/503 y degradación 502.
+- POST /threat-intel/sync y manage.py sync_threat_intel: feed CISA KEV
+  simulado, últimas N por dateAdded, idempotente por CVE (aupdate_or_create
+  + embedding determinista 384), estándar CISA KEV y sin telemetría.
+- seed_owasp enriquecido con keywords de código (SELECT, cursor.execute,
+  subprocess -> A05:2025; alg: none -> A07:2025): el vocabulario indexado
+  del RAG las admite y las consultas de snippets llegan al control.
 - POST /api/iam/chat (alias /chat): conversación sin evaluación ni telemetría;
   Bearer opcional (401 si es inválido); JWT->CODE_AUDIT con el token
   redactado en BD y en la respuesta; cloud/linux simulados desde el chat;
@@ -34,16 +40,26 @@ Cubierto:
 - CORS: preflight para http://localhost:5173 (rama sync y async del middleware).
 """
 
+import copy
 import os
+from io import StringIO
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from django.core.management import call_command
+from django.core.management.base import CommandError
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import AsyncClient, Client, TestCase
 
 from iam import engine_client
-from iam.models import SecurityFinding, TelemetryLog, User
+from iam.models import OwaspKnowledgeChunk, SecurityFinding, TelemetryLog, User
+from iam.owasp import OWASP_EMBEDDING_DIMENSIONS, search_owasp_context
 from iam.routers.honeypot import HONEYTOKEN_CANARY
 from iam.security import create_access_token, decode_access_token
+from iam.threat_intel import (
+    KEV_FEED_URL,
+    ThreatIntelSyncError,
+    fetch_kev_catalog,
+)
 
 _BROWSER_UA = "Mozilla/5.0 (X11; Linux x86_64) Firefox/125.0"
 _ALLOWED_ORIGIN = "http://localhost:5173"
@@ -1033,6 +1049,233 @@ class VoiceTranscribeEndpointTests(TestCase):
         self.assertEqual(response.status_code, 502, msg=response.content)
         self.assertIn("400", response.json()["detail"])
         self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+
+class ThreatIntelSyncTests(TestCase):
+    """POST /threat-intel/sync y ``manage.py sync_threat_intel`` (feed simulado)."""
+
+    _FAKE_CATALOG = {
+        "title": "CISA Catalog of Known Exploited Vulnerabilities",
+        "catalogVersion": "2026.12.04",
+        "dateReleased": "2026-12-04T18:49:17.5459Z",
+        "count": 3,
+        "vulnerabilities": [
+            {
+                "cveID": "CVE-2026-99991",
+                "vendorProject": "Acme",
+                "product": "Widget Server",
+                "vulnerabilityName": "Acme Widget Server RCE Vulnerability",
+                "dateAdded": "2026-12-01",
+                "shortDescription": (
+                    "Ejecución remota de código explotada en la naturaleza."
+                ),
+                "requiredAction": "Aplicar las mitigaciones del fabricante.",
+                "dueDate": "2026-12-18",
+                "knownRansomwareCampaignUse": "Known",
+                "notes": "",
+            },
+            {
+                "cveID": "CVE-2026-99990",
+                "vendorProject": "Blog",
+                "product": "CMS",
+                "vulnerabilityName": "Blog CMS SQL Injection Vulnerability",
+                "dateAdded": "2026-11-20",
+                "shortDescription": (
+                    "Inyección SQL por parámetro id sin parametrizar."
+                ),
+                "requiredAction": "Actualizar a la versión corregida.",
+                "dueDate": "2026-12-05",
+                "knownRansomwareCampaignUse": "Unknown",
+                "notes": "",
+            },
+            {
+                # Entrada sin CVE válido: se descarta con skipped += 1.
+                "cveID": "SIN-CVE",
+                "dateAdded": "2026-12-02",
+                "shortDescription": "Entrada malformada del feed.",
+            },
+        ],
+    }
+
+    @staticmethod
+    def _catalog_copy() -> dict:
+        return copy.deepcopy(ThreatIntelSyncTests._FAKE_CATALOG)
+
+    @patch("iam.threat_intel.fetch_kev_catalog", new_callable=AsyncMock)
+    async def test_sync_indexes_latest_kevs_in_pgvector(self, fetch_mock):
+        catalog = self._catalog_copy()
+        # El feed llega ordenado por dateAdded ascendente: la selección
+        # "últimas N" la hace fetch_kev_catalog, aquí ya viene recortada.
+        catalog["vulnerabilities"] = catalog["vulnerabilities"][:2]
+        fetch_mock.return_value = {
+            "catalog_version": catalog["catalogVersion"],
+            "date_released": catalog["dateReleased"],
+            "vulnerabilities": catalog["vulnerabilities"],
+        }
+
+        response = await AsyncClient().post("/threat-intel/sync")
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        self.assertEqual(body["synced"], 2)
+        self.assertEqual(body["created"], 2)
+        self.assertEqual(body["updated"], 0)
+        self.assertEqual(body["skipped"], 0)
+        self.assertEqual(body["source"], KEV_FEED_URL)
+        self.assertEqual(body["catalog_version"], "2026.12.04")
+        # La más reciente primero (dateAdded 2026-12-01 > 2026-11-20).
+        self.assertEqual(body["cves"], ["CVE-2026-99991", "CVE-2026-99990"])
+
+        chunk = await OwaspKnowledgeChunk.objects.aget(code="CVE-2026-99991")
+        self.assertEqual(chunk.standard, OwaspKnowledgeChunk.Standard.CISA_KEV)
+        self.assertEqual(chunk.title, "Acme Widget Server RCE Vulnerability")
+        self.assertIn("Widget Server", chunk.description)
+        self.assertIn("2026-12-18", chunk.remediation_guide)
+        self.assertEqual(len(chunk.embedding), OWASP_EMBEDDING_DIMENSIONS)
+
+        # Indexar inteligencia no es un evento del contrato: nada en BD.
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+        self.assertEqual(await SecurityFinding.objects.acount(), 0)
+
+    @patch("iam.threat_intel.fetch_kev_catalog", new_callable=AsyncMock)
+    async def test_sync_is_idempotent_and_skips_invalid_cves(self, fetch_mock):
+        catalog = self._catalog_copy()
+        fetch_mock.return_value = {
+            "catalog_version": catalog["catalogVersion"],
+            "date_released": catalog["dateReleased"],
+            "vulnerabilities": catalog["vulnerabilities"],
+        }
+        client = AsyncClient()
+        first = await client.post("/threat-intel/sync")
+        second = await client.post("/threat-intel/sync")
+
+        self.assertEqual(first.status_code, 200, msg=first.content)
+        self.assertEqual(second.status_code, 200, msg=second.content)
+        # La segunda pasada actualiza (idempotente por CVE) y descarta la
+        # entrada sin CVE en ambas.
+        self.assertEqual(first.json()["skipped"], 1)
+        self.assertEqual(second.json()["created"], 0)
+        self.assertEqual(second.json()["updated"], 2)
+        self.assertEqual(second.json()["skipped"], 1)
+        self.assertEqual(await OwaspKnowledgeChunk.objects.acount(), 2)
+
+    @patch("iam.threat_intel.fetch_kev_catalog", new_callable=AsyncMock)
+    async def test_network_failure_degrades_to_502(self, fetch_mock):
+        fetch_mock.side_effect = ThreatIntelSyncError(
+            "No se pudo descargar el feed KEV de CISA."
+        )
+        response = await AsyncClient().post("/threat-intel/sync")
+        self.assertEqual(response.status_code, 502)
+        self.assertIn("KEV", response.json()["detail"])
+        self.assertEqual(await OwaspKnowledgeChunk.objects.acount(), 0)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    def test_command_sync_threat_intel_with_limit(self):
+        """El comando CLI comparte el flujo y pasa --limit intacto.
+
+        El ORM real lo cubren los tests del endpoint (transaccionales);
+        ``asyncio.run`` dentro de un TestCase escribiría fuera de su
+        transacción, así que aquí se mockea ``sync_kev_catalog``.
+        """
+        with patch(
+            "iam.management.commands.sync_threat_intel.sync_kev_catalog",
+            new_callable=AsyncMock,
+        ) as sync_mock:
+            sync_mock.return_value = {
+                "synced": 2,
+                "created": 2,
+                "updated": 0,
+                "skipped": 0,
+                "source": KEV_FEED_URL,
+                "catalog_version": "2026.12.04",
+                "date_released": "2026-12-04T18:49:17.5459Z",
+                "cves": ["CVE-2026-99991", "CVE-2026-99990"],
+            }
+            stdout = StringIO()
+            call_command("sync_threat_intel", "--limit", 2, stdout=stdout)
+
+        output = stdout.getvalue()
+        self.assertIn("2 vulnerabilidades indexadas", output)
+        self.assertIn("2 creadas", output)
+        self.assertIn("Catálogo 2026.12.04", output)
+        self.assertEqual(sync_mock.await_args.kwargs, {"limit": 2})
+
+    def test_command_reports_failure_as_command_error(self):
+        with patch(
+            "iam.management.commands.sync_threat_intel.sync_kev_catalog",
+            new_callable=AsyncMock,
+        ) as sync_mock:
+            sync_mock.side_effect = ThreatIntelSyncError("CISA respondió HTTP 503.")
+            with self.assertRaises(CommandError):
+                call_command("sync_threat_intel", stdout=StringIO())
+
+    @patch("iam.threat_intel.httpx.AsyncClient")
+    async def test_fetch_downloads_cisa_feed_and_slices_latest(self, client_cls):
+        """fetch_kev_catalog apunta al feed oficial y recorta por dateAdded."""
+        catalog = self._catalog_copy()
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = catalog
+        mock_response.content = b"0" * 1024
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_response
+        client_cls.return_value.__aenter__.return_value = mock_client
+
+        result = await fetch_kev_catalog(limit=2)
+
+        self.assertEqual(mock_client.get.await_args.args[0], KEV_FEED_URL)
+        self.assertEqual(result["catalog_version"], "2026.12.04")
+        # Últimas 2 por dateAdded: la de 2026-12-02 (sin CVE) y la de
+        # 2026-12-01; la de noviembre queda fuera.
+        dates = [item["dateAdded"] for item in result["vulnerabilities"]]
+        self.assertEqual(dates, ["2026-12-02", "2026-12-01"])
+
+    @patch("iam.threat_intel.httpx.AsyncClient")
+    async def test_fetch_rejects_invalid_payload(self, client_cls):
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"title": "sin vulnerabilidades"}
+        mock_response.content = b"{}"
+        mock_client = AsyncMock()
+        mock_client.get.return_value = mock_response
+        client_cls.return_value.__aenter__.return_value = mock_client
+
+        fetch = fetch_kev_catalog
+        with self.assertRaises(ThreatIntelSyncError):
+            await fetch()
+
+
+class CodeKeywordsEnrichmentTests(TestCase):
+    """seed_owasp enriquecido: snippets de código llegan al control correcto."""
+
+    def setUp(self):
+        super().setUp()
+        call_command("seed_owasp", verbosity=0)
+
+    def test_code_keywords_are_in_the_indexed_vocabulary(self):
+        from iam.owasp import _indexed_vocabulary
+
+        vocabulary = _indexed_vocabulary()
+        # SELECT / cursor.execute / subprocess -> A05:2025. ``_tokens``
+        # pliega plurales: "subprocess" indexa como "subproces" (la consulta
+        # se pliega igual, así que la colisión es consistente).
+        for token in ("select", "cursor", "execute", "subproces"):
+            self.assertIn(token, vocabulary, msg=token)
+        # alg: none -> A07:2025.
+        for token in ("alg", "none"):
+            self.assertIn(token, vocabulary, msg=token)
+
+    def test_snippet_queries_reach_the_right_control(self):
+        cases = (
+            ("SELECT cursor.execute sql crudo", "A05:2025"),
+            ("inyeccion de comandos subprocess os.system", "A05:2025"),
+            ("el token jwt declara alg: none", "A07:2025"),
+        )
+        for query, expected_code in cases:
+            with self.subTest(query=query):
+                context = search_owasp_context(query, top_k=3)
+                codes = [item["code"] for item in context]
+                self.assertIn(expected_code, codes)
 
 
 class ChatCopilotEndpointTests(ForceFallbackMixin, TestCase):
