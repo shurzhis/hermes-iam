@@ -1,0 +1,103 @@
+rules:
+  - id: hermes-jwt-insecure-decode
+    languages: [python]
+    severity: ERROR
+    message: "Decodificación JWT insegura (CWE-347): falta restringir 'algorithms' o se deshabilitó firma."
+    pattern-either:
+      - pattern: jwt.decode($TOKEN, $KEY, ..., options={"verify_signature": False}, ...)
+      - pattern: jwt.decode($TOKEN, $KEY)
+
+  - id: hermes-jwt-hardcoded-secret
+    languages: [python]
+    severity: ERROR
+    message: "Secreto criptográfico hardcodeado (CWE-798)."
+    pattern-either:
+      - pattern: jwt.encode($PAYLOAD, "...", ...)
+      - pattern: SECRET_KEY = "..."
+
+  - id: hermes-api-wildcard-cors
+    languages: [python]
+    severity: ERROR
+    message: "Política CORS con comodín '*' (CWE-942)."
+    pattern-either:
+      - pattern: CORS_ALLOW_ALL_ORIGINS = True
+      - pattern: allow_origins=["*"]
+      - pattern: 'response["Access-Control-Allow-Origin"] = "*"'
+
+  - id: hermes-api-unauthenticated-mutation
+    languages: [python]
+    severity: WARNING
+    message: "Endpoint crítico expuesto con auth=None (CWE-306)."
+    pattern-either:
+      - pattern: |
+          @$ROUTER.post(..., auth=None, ...)
+          def $FUNC(...): ...
+      - pattern: |
+          @$ROUTER.post(..., auth=None, ...)
+          async def $FUNC(...): ...
+      - pattern: |
+          @$ROUTER.delete(..., auth=None, ...)
+          def $FUNC(...): ...
+      - pattern: |
+          @$ROUTER.delete(..., auth=None, ...)
+          async def $FUNC(...): ...
+
+  - id: hermes-sqli-python
+    languages: [python]
+    severity: ERROR
+    message: "Inyección SQL (CWE-89): consulta armada con f-strings o concatenación."
+    pattern-either:
+      - pattern: $CURSOR.execute(f"...", ...)
+      - pattern: $CURSOR.execute($QUERY + $VAR, ...)
+      - pattern: $MODEL.objects.raw(f"...", ...)
+
+  - id: hermes-xss-frontend
+    languages: [javascript, typescript]
+    severity: ERROR
+    message: "Vulnerabilidad XSS en DOM/React (CWE-79): inserción directa de HTML."
+    pattern-either:
+      - pattern: dangerouslySetInnerHTML={{ __html: $VAR }}
+      - pattern: $EL.innerHTML = $VAR
+      - pattern: document.write($VAR)
+
+  - id: hermes-ssrf-python
+    languages: [python]
+    severity: ERROR
+    message: "Posible SSRF (CWE-918): petición HTTP saliente con URL interpolada (riesgo IMDSv1 EC2)."
+    pattern-either:
+      - pattern: httpx.get(f"...", ...)
+      - pattern: httpx.post(f"...", ...)
+      - pattern: $CLIENT.get(f"...", ...)
+      - pattern: requests.get(f"...", ...)
+
+  - id: hermes-csrf-django
+    languages: [python]
+    severity: WARNING
+    message: "Protección CSRF deshabilitada (CWE-352)."
+    pattern-either:
+      - pattern: |
+          @csrf_exempt
+          def $FUNC(...): ...
+      - pattern: CSRF_COOKIE_SECURE = False
+
+  - id: hermes-reverse-shell-backdoor
+    languages: [python, bash, javascript, typescript]
+    severity: ERROR
+    message: "Posible Reverse Shell detectada (CWE-506): redirección de descriptores hacia red externa."
+    pattern-either:
+      - pattern: os.dup2($SOCK.fileno(), 0)
+      - pattern: pty.spawn("/bin/sh")
+      - pattern: pty.spawn("/bin/bash")
+      - pattern-regex: '(/dev/tcp/|nc\s+.*-e\s+/bin/(ba)?sh|mkfifo\s+/tmp/)'
+
+  - id: hermes-command-injection-rce
+    languages: [python]
+    severity: ERROR
+    message: "Inyección de Comandos / RCE (CWE-78): shell=True o cadenas interpoladas permiten lanzar una reverse shell."
+    pattern-either:
+      - pattern: os.system(f"...")
+      - pattern: os.system($CMD + $VAR)
+      - pattern: subprocess.Popen(..., shell=True, ...)
+      - pattern: subprocess.run(..., shell=True, ...)
+      - pattern: subprocess.call(..., shell=True, ...)
+      - pattern: pickle.loads($DATA)

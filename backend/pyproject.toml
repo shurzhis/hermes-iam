@@ -1,0 +1,31 @@
+[project]
+name = "backend"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "shurzhis", email = "creepyvamp@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "boto3>=1.44.19",
+    "django>=6.1.4",
+    "django-ninja>=1.8.0",
+    "httpx>=0.29.0",
+    "langchain-openai>=1.8.7",
+    "langgraph>=1.2.25",
+    "pgvector>=0.5.1",
+    "psycopg[binary]>=3.3.9",
+    "pydantic-settings>=2.16.4",
+    "pyjwt[crypto]>=2.15.1",
+    "rich>=15.0.0",
+    "semgrep>=1.188.0",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+backend = "backend:main"
+
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13.0"]
+build-backend = "uv_build"

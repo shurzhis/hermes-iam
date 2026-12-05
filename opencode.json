@@ -1,0 +1,36 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "instructions": ["AGENTS.md", "CONTRACTS.md"],
+  "permission": {
+    "skill": {
+      "*": "allow"
+    }
+  },
+  "agent": {
+    "frontend-dev": {
+      "description": "Especialista en Vite, React, TypeScript y telemetría Purple Team",
+      "model": "opencode-go/gpt-6-luna",
+      "prompt": "Activa tus skills react-purple-telemetry y purple-team-semgrep-jwt. Tu única área de escritura es frontend/; tienes prohibido tocar backend/."
+    },
+    "backend-iam": {
+      "description": "Especialista en Django 5 Async, Django Ninja, Pydantic v2 y pgvector",
+      "model": "opencode-go/glm-5.3",
+      "prompt": "Activa tus skills django-ninja-async-pgvector y purple-team-semgrep-jwt. Tu única área de escritura es backend/iam/ y backend/core/."
+    },
+    "hermes-ai": {
+      "description": "Arquitecto de LangGraph, Semgrep, AWS/EC2, Multi-Cloud, Linux y MCP",
+      "model": "opencode-go/kimi-k3.1-pro",
+      "prompt": "Activa tus skills langgraph-groq-mcp, purple-team-semgrep-jwt, aws-iam-ciel-auditor y hybrid-multicloud-linux-iam. Inspecciona _legacy_hermes/ y escribe únicamente en backend/hermes_engine/."
+    }
+  },
+  "watcher": {
+    "ignore": [
+      ".venv/**",
+      "backend/.venv/**",
+      "**/node_modules/**",
+      "**/__pycache__/**",
+      "_legacy_hermes/**",
+      "*.sqlite3"
+    ]
+  }
+}
