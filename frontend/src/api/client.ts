@@ -19,6 +19,11 @@
  *                                       aún no desplegado: la consola
  *                                       reintenta vía /chat si responde
  *                                       404/405/501)
+ *  - POST /voice/transcribe           · audio MediaRecorder → texto
+ *                                       (fallback STT en navegadores sin
+ *                                       SpeechRecognition, p. ej. Firefox
+ *                                       Linux; el hook de voz reporta el
+ *                                       fallo si el router no existe)
  *
  * Reglas de la skill react-purple-telemetry:
  *  - El JWT NO se persiste: llega por parámetro y se guarda en `useState`.
@@ -37,6 +42,7 @@ import type {
   LoginPayload,
   LoginResponse,
   TelemetryResponse,
+  VoiceTranscribeResponse,
 } from './types'
 
 /** Honeytoken canario por defecto del señuelo (HONEYPOT_CANARY_TOKEN). */
@@ -54,6 +60,7 @@ const ENDPOINTS = {
   auditLinux: '/api/iam/audit-linux',
   auditApi: '/audit-api',
   chat: '/chat',
+  voiceTranscribe: '/voice/transcribe',
 } as const
 
 /** Opciones comunes de cada llamada HTTP. */
@@ -128,14 +135,21 @@ async function request<T>(
   if (options.simulatedIp && options.simulatedIp.trim().length > 0) {
     headers['X-Forwarded-For'] = options.simulatedIp.trim()
   }
-  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  /**
+   * Con FormData el navegador fija Content-Type (multipart + boundary):
+   * jamás se fuerza `application/json` sobre un cuerpo multipart.
+   */
+  if (body !== undefined && !(body instanceof FormData)) {
+    headers['Content-Type'] = 'application/json'
+  }
 
   let response: Response
   try {
     response = await fetch(path, {
       method,
       headers,
-      body: body === undefined ? null : JSON.stringify(body),
+      body:
+        body === undefined ? null : body instanceof FormData ? body : JSON.stringify(body),
       signal: options.signal,
     })
   } catch (cause) {
@@ -235,5 +249,26 @@ export const hermesApi = {
    */
   chat(payload: ChatPayload, options: RequestOptions = {}): Promise<ChatResponse> {
     return request('POST', ENDPOINTS.chat, payload, options)
+  },
+
+  /**
+   * POST /voice/transcribe — audio grabado (MediaRecorder) → texto.
+   *
+   * multipart/form-data: el blob de audio en `audio` (webm/ogg/m4a según
+   * el códec del navegador) y el idioma en `language` (es-MX). Se usa
+   * cuando el navegador NO expone SpeechRecognition (p. ej. Firefox
+   * Linux): el texto reconocido vuelve como orden de la consola. Bearer
+   * opcional, en memoria como siempre (nunca storage).
+   */
+  transcribeVoice(
+    blob: Blob,
+    language: string,
+    options: RequestOptions = {},
+  ): Promise<VoiceTranscribeResponse> {
+    const form = new FormData()
+    const ext = blob.type.includes('mp4') ? 'm4a' : blob.type.includes('ogg') ? 'ogg' : 'webm'
+    form.append('audio', blob, `grabacion.${ext}`)
+    form.append('language', language)
+    return request('POST', ENDPOINTS.voiceTranscribe, form, options)
   },
 }

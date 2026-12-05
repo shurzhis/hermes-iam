@@ -28,12 +28,17 @@ que no cumple el contrato, se aplica un fallback heurístico determinista que:
 - nunca lanza excepciones hacia los endpoints: cualquier fallo se degrada a
   una decisión conservadora y queda registrado en el log.
 
-Además de las 7 claves del contrato, el diccionario devuelto añade dos claves
+Además de las 7 claves del contrato, el diccionario devuelto añade tres claves
 internas (no forman parte del contrato del motor):
 
 - ``engine_invoked``:      si se llegó a invocar el motor real;
 - ``persisted_by_engine``: si el motor completó con éxito (y por tanto ya
-  persistió telemetría y hallazgos por sí mismo).
+  persistió telemetría y hallazgos por sí mismo);
+- ``spoken_reply``:        respuesta hablada (TTS) opcional que el motor puede
+                           añadir a su resultado crudo (claves ``spoken_reply``
+                           / ``voice_reply`` / ``spoken_text``); ``None`` si
+                           no la aporta — cada endpoint construye entonces su
+                           fallback determinista (``iam.spoken``).
 
 Nota: si el motor se invocó pero falló a mitad del grafo, no se persiste nada
 desde aquí (no se puede saber si el nodo de persistencia alcanzó a ejecutarse
@@ -73,6 +78,10 @@ EVENT_CHAT_COPILOT = "CHAT_COPILOT"
 #: son obligatorias, pero si aparecen el copiloto de ``iam`` las aprovecha.
 _CHAT_REPLY_KEYS = ("reply", "chat_reply", "ai_reply", "answer")
 _CHAT_INTENT_KEYS = ("intent", "chat_intent", "detected_intent")
+
+#: Claves opcionales con la respuesta hablada (TTS) del motor; se expone como
+#: ``spoken_reply`` para que los endpoints la prefieran sobre su fallback.
+_SPOKEN_REPLY_KEYS = ("spoken_reply", "voice_reply", "spoken_text")
 
 DECISION_ALLOW = "ALLOW"
 DECISION_REQUIRE_MFA = "REQUIRE_MFA"
@@ -144,8 +153,8 @@ def _normalize_result(raw: Any) -> dict[str, Any] | None:
     }
 
 
-def _extract_chat_extra(raw: Any, keys: tuple[str, ...]) -> str | None:
-    """Extrae una clave conversacional opcional del resultado crudo del motor."""
+def _extract_extra_text(raw: Any, keys: tuple[str, ...]) -> str | None:
+    """Extrae una clave opcional del resultado crudo del motor."""
     if not isinstance(raw, dict):
         return None
     for key in keys:
@@ -369,9 +378,10 @@ async def evaluate_iam_event_safe(
     Wrapper del contrato ``evaluate_iam_event``. NUNCA lanza excepciones.
 
     Devuelve las 7 claves del contrato + ``engine_invoked`` +
-    ``persisted_by_engine`` (claves internas, ver docstring del módulo).
-    ``persist_fallback=False`` permite que un endpoint persista el fallback
-    con una política propia sin duplicar registros.
+    ``persisted_by_engine`` + ``spoken_reply`` (claves internas, ver
+    docstring del módulo). ``persist_fallback=False`` permite que un
+    endpoint persista el fallback con una política propia sin duplicar
+    registros.
     """
     fn = _load_engine()
     if fn is not None:
@@ -395,20 +405,35 @@ async def evaluate_iam_event_safe(
             raw = None
         result = _normalize_result(raw)
         if result is not None:
-            return {**result, "engine_invoked": True, "persisted_by_engine": True}
+            return {
+                **result,
+                "spoken_reply": _extract_extra_text(raw, _SPOKEN_REPLY_KEYS),
+                "engine_invoked": True,
+                "persisted_by_engine": True,
+            }
         logger.warning(
             "El motor devolvió un resultado que no cumple el contrato "
             "(event_type=%s); se usa el fallback sin re-persistir.",
             event_type,
         )
         degraded = await _fallback_evaluate(event_type, payload)
-        return {**degraded, "engine_invoked": True, "persisted_by_engine": False}
+        return {
+            **degraded,
+            "spoken_reply": None,
+            "engine_invoked": True,
+            "persisted_by_engine": False,
+        }
 
     # Motor no disponible: fallback con persistencia propia opcional.
     result = await _fallback_evaluate(event_type, payload)
     if persist_fallback:
         await _persist_fallback(event_type, payload, result)
-    return {**result, "engine_invoked": False, "persisted_by_engine": False}
+    return {
+        **result,
+        "spoken_reply": None,
+        "engine_invoked": False,
+        "persisted_by_engine": False,
+    }
 
 
 async def evaluate_chat_copilot(payload: dict[str, Any]) -> dict[str, Any]:
@@ -426,11 +451,12 @@ async def evaluate_chat_copilot(payload: dict[str, Any]) -> dict[str, Any]:
     que el motor puede añadir al resultado y las expone como:
 
     - ``chat_reply``:  respuesta natural del LLM (``None`` si no la aporta);
-    - ``chat_intent``: intención detectada por el motor (``None`` ídem).
+    - ``chat_intent``: intención detectada por el motor (``None`` ídem);
+    - ``spoken_reply``: respuesta hablada (TTS) del motor (``None`` ídem).
 
     Si el motor no está disponible, falla o devuelve un resultado que no
-    cumple el contrato, se degrada al fallback heurístico con ambas claves
-    en ``None``.
+    cumple el contrato, se degrada al fallback heurístico con las tres
+    claves en ``None``.
     """
     fn = _load_engine()
     if fn is not None:
@@ -456,8 +482,9 @@ async def evaluate_chat_copilot(payload: dict[str, Any]) -> dict[str, Any]:
         if result is not None:
             return {
                 **result,
-                "chat_reply": _extract_chat_extra(raw, _CHAT_REPLY_KEYS),
-                "chat_intent": _extract_chat_extra(raw, _CHAT_INTENT_KEYS),
+                "chat_reply": _extract_extra_text(raw, _CHAT_REPLY_KEYS),
+                "chat_intent": _extract_extra_text(raw, _CHAT_INTENT_KEYS),
+                "spoken_reply": _extract_extra_text(raw, _SPOKEN_REPLY_KEYS),
                 "engine_invoked": True,
                 "persisted_by_engine": True,
             }
@@ -475,6 +502,7 @@ async def evaluate_chat_copilot(payload: dict[str, Any]) -> dict[str, Any]:
         **degraded,
         "chat_reply": None,
         "chat_intent": None,
+        "spoken_reply": None,
         "engine_invoked": fn is not None,
         "persisted_by_engine": False,
     }

@@ -26,6 +26,101 @@ from hermes_engine.auditors.linux_ssh import audit_linux
 logger = logging.getLogger(__name__)
 
 Decision = Literal["ALLOW", "REQUIRE_MFA", "BLOCK_AND_REVOKE"]
+
+
+def build_spoken_reply(
+    *,
+    decision: str,
+    risk_score: Any,
+    attack_detected: bool = False,
+    attack_type: str | None = None,
+    remediation: str | None = None,
+) -> str:
+    """Resume el resultado en tres frases habladas, sin Markdown ni código."""
+    try:
+        score = float(risk_score)
+    except (TypeError, ValueError):
+        score = 50.0
+    if not math.isfinite(score):
+        score = 50.0
+    score = min(100.0, max(0.0, score))
+
+    if decision == "BLOCK_AND_REVOKE":
+        risk_sentence = (
+            "Atención: Hermes bloqueó la operación y ordenó revocar el acceso "
+            f"por un riesgo de {score:.0f} sobre 100."
+        )
+    elif decision == "ALLOW":
+        risk_sentence = (
+            f"Análisis completado: el riesgo es {score:.0f} sobre 100 "
+            "y la operación puede continuar."
+        )
+    else:
+        risk_sentence = (
+            "Hermes mantiene la operación bajo verificación adicional; "
+            f"el riesgo calculado es {score:.0f} sobre 100."
+        )
+
+    readable_attack = re.sub(
+        r"[^A-Za-z0-9ÁÉÍÓÚáéíóúÑñ ]+",
+        " ",
+        str(attack_type or "").replace("_", " "),
+    ).strip()[:90]
+    if attack_detected:
+        finding_sentence = (
+            f"La amenaza principal es {readable_attack or 'un hallazgo de seguridad'}; "
+            "la evidencia ya está separada de las acciones defensivas."
+        )
+    elif decision == "ALLOW":
+        finding_sentence = (
+            "No detecté una amenaza activa en el alcance revisado y conservaré "
+            "la telemetría como referencia."
+        )
+    else:
+        finding_sentence = (
+            "Aún falta contexto o confirmación, así que el equipo Purple Team "
+            "mantendrá la validación bajo vigilancia."
+        )
+
+    attack = str(attack_type or "").upper()
+    if not remediation:
+        patch_sentence = (
+            "No hay un parche pendiente; mantendré los controles preventivos "
+            "y la monitorización."
+        )
+    elif attack == "SQL_INJECTION":
+        patch_sentence = (
+            "El parche parametriza las consultas y separa los datos del SQL; "
+            "valídalo en staging antes de aplicarlo."
+        )
+    elif attack.startswith("JWT_") or attack == "MALFORMED_JWT":
+        patch_sentence = (
+            "El parche refuerza la firma, la expiración y la revocación de los "
+            "tokens; valídalo en staging antes de aplicarlo."
+        )
+    elif "SSRF" in attack or attack.startswith(("URL_", "INSECURE_HTTP")):
+        patch_sentence = (
+            "El parche restringe los destinos y valida cada conexión de red; "
+            "revísalo en staging antes de aplicarlo."
+        )
+    elif attack.startswith(("SSH_", "SHADOW_", "UID0_", "SUDO_")):
+        patch_sentence = (
+            "El parche endurece la configuración y reduce los privilegios; "
+            "pruébalo antes de recargar cualquier servicio."
+        )
+    elif attack.startswith(("CLOUD_", "AWS_", "AZURE_", "GCP_")):
+        patch_sentence = (
+            "El parche reduce los permisos al mínimo necesario y elimina los "
+            "accesos injustificados; valídalo antes de desplegarlo."
+        )
+    else:
+        patch_sentence = (
+            "La guía defensiva está lista; si incluye un parche, revísalo y "
+            "valídalo en staging antes de aplicarlo."
+        )
+    return " ".join((risk_sentence, finding_sentence, patch_sentence))
+
+
 CopilotIntent = Literal[
     "API_AUDIT",
     "CODE_AUDIT",
@@ -111,21 +206,29 @@ def contract_result(
     attack_type: str | None, ai_diagnosis: str, remediation: str | None,
     alert_dispatched: bool = False,
 ) -> dict[str, Any]:
-    """Construye exactamente el contrato publico."""
+    """Conserva las siete claves del contrato y añade el resumen hablado."""
     try:
         score = float(risk_score)
     except (TypeError, ValueError):
         score = 50.0
     if not math.isfinite(score):
         score = 50.0
+    score = min(100.0, max(0.0, score))
     return {
         "decision": decision,
-        "risk_score": min(100.0, max(0.0, score)),
+        "risk_score": score,
         "attack_detected": bool(attack_detected),
         "attack_type": str(attack_type) if attack_type else None,
         "ai_diagnosis": str(ai_diagnosis),
         "remediation": str(remediation) if remediation is not None else None,
         "alert_dispatched": bool(alert_dispatched),
+        "spoken_reply": build_spoken_reply(
+            decision=decision,
+            risk_score=score,
+            attack_detected=attack_detected,
+            attack_type=attack_type,
+            remediation=remediation,
+        ),
     }
 
 
@@ -891,7 +994,7 @@ async def execute_copilot_plan(plan: Mapping[str, Any]) -> dict[str, Any]:
 
 
 async def run_copilot(payload: Mapping[str, Any] | str | None = None, **options: Any) -> dict[str, Any]:
-    """Recibe un mensaje o payload con message y devuelve siete campos."""
+    """Devuelve las siete claves del contrato más ``spoken_reply``."""
     if isinstance(payload, Mapping):
         raw_payload: Mapping[str, Any] = {**payload, **options}
     elif payload is None:
@@ -942,7 +1045,7 @@ def sanitize_copilot_payload(payload: Mapping[str, Any] | str | None) -> dict[st
 
 
 __all__ = [
-    "audit_copilot", "build_copilot_plan", "chat_copilot", "classify_intent",
+    "audit_copilot", "build_copilot_plan", "build_spoken_reply", "chat_copilot", "classify_intent",
     "detect_intent", "execute_copilot_plan", "extract_parameters", "parse_copilot_message",
     "run_copilot", "safe_copilot_plan", "sanitize_copilot_payload",
 ]

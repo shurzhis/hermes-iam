@@ -17,6 +17,7 @@ from iam.engine_client import (
 )
 from iam.models import SecurityFinding, TelemetryLog
 from iam.schemas import AuditCloudIn, AuditCloudOut
+from iam.spoken import spoken_fallback
 from iam.utils import client_ip
 
 router = Router()
@@ -184,6 +185,15 @@ async def audit_cloud(request: HttpRequest, data: AuditCloudIn) -> AuditCloudOut
         ai_diagnosis=ai_diagnosis,
         remediation=remediation,
         alert_dispatched=result["alert_dispatched"],
+        # La voz del motor pasa por el redactor; el fallback solo habla de
+        # textos ya saneados.
+        spoken_reply=_redact_sensitive_text(result.get("spoken_reply"))
+        or spoken_fallback(
+            result,
+            label="Auditoría multi-nube",
+            attack_type=attack_type,
+            ai_diagnosis=ai_diagnosis,
+        ),
     )
 
 

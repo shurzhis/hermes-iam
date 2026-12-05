@@ -10,6 +10,7 @@ import {
 import { mentionsHoneypot, runFallbackAudit } from '../chat/intent'
 import type { ChatEntry, ChatRole, SystemTone } from '../chat/types'
 import { formatClock } from '../utils/severity'
+import { buildSpokenText, useHermesVoice } from '../hooks/useHermesVoice'
 import ApiSelect from './ApiSelect'
 import ChatMessage from './ChatMessage'
 import LoginBar from './LoginBar'
@@ -28,11 +29,20 @@ import LoginBar from './LoginBar'
  *    sin el router desplegado), la orden se enruta LOCALMENTE de forma
  *    determinista a los endpoints reales (src/chat/intent.ts).
  *  - Botones rápidos de sugerencia: auditar jwt / auditar aws / auditar
- *    linux ssh (rellenan el compositor), auditar código backend (planta
- *    una orden lista para pegar código Python/Java/Go/JS), auditar api /
- *    endpoint (despliega el mini-selector ApiSelect: método HTTP + URL +
- *    bearer opcional → POST /audit-api o /chat) y disparar honeytoken
- *    (dispara el GET directo al señuelo con el canario).
+ *    azure / auditar gcp / auditar linux ssh (rellenan el compositor),
+ *    auditar código backend (planta una orden lista para pegar código
+ *    Python/Java/Go/JS), auditar api / endpoint (despliega el
+ *    mini-selector ApiSelect: método HTTP + URL + bearer opcional →
+ *    POST /audit-api o /chat) y disparar honeytoken (dispara el GET
+ *    directo al señuelo con el canario).
+ *  - Voz (useHermesVoice): TTS SIEMPRE activo que lee en voz alta el
+ *    `spoken_reply` de cada respuesta o auditoría (speechSynthesis,
+ *    español es-MX/es-ES, velocidad 1.05), con botón "silenciar voz" en
+ *    la cabecera e indicador "hermes hablando…" mientras suena.
+ *    Push-to-Talk junto al textarea (SpeechRecognition nativo es-MX o
+ *    MediaRecorder → POST /voice/transcribe en Firefox Linux) y botón
+ *    "modo llamada" que reactiva el micrófono automáticamente al
+ *    terminar cada locución (bucle hands-free).
  *  - Login compacto arriba (LoginBar): el JWT vive SOLO en el useState
  *    de App — jamás en storage (skill react-purple-telemetry).
  */
@@ -75,6 +85,16 @@ const SUGGESTIONS: readonly Suggestion[] = [
     id: 'aws',
     label: 'auditar aws',
     order: 'audita la postura IAM de mi cuenta AWS (modo simulado)',
+  },
+  {
+    id: 'azure',
+    label: 'auditar azure',
+    order: 'audita la postura IAM de mi tenant Azure / Entra ID (modo simulado)',
+  },
+  {
+    id: 'gcp',
+    label: 'auditar gcp',
+    order: 'audita la postura IAM de mi proyecto Google Cloud (modo simulado)',
   },
   {
     id: 'ssh',
@@ -123,6 +143,19 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
 
+  /**
+   * Voz de Hermes: TTS del spoken_reply, Push-to-Talk y modo llamada.
+   * La transcripción del micrófono entra como una orden más del
+   * copiloto; el JWT opcional viaja por callback (nunca por storage).
+   */
+  const voice = useHermesVoice({
+    onTranscript: (text) => {
+      void sendChatOrder(text)
+    },
+    onNote: handleNote,
+    getToken: () => token,
+  })
+
   /** Añade una línea al transcript con id e hora UTC de la consola. */
   function addEntry(role: ChatRole, text: string, extra?: Partial<ChatEntry>): void {
     const id = nextIdRef.current
@@ -159,14 +192,15 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
       await hermesApi.getHoneypotKeys({ canaryToken: HONEYTOKEN_CANARY })
     } catch (cause) {
       if (cause instanceof HermesApiError && cause.status === 403) {
-        addEntry(
-          'hermes',
+        const message =
           '403 · Authentication credentials were not provided. — señuelo activado: ' +
-            'el acceso quedó registrado como incidente HONEYPOT; obsérvalo expandiéndolo en el radar.',
-        )
+          'el acceso quedó registrado como incidente HONEYPOT; obsérvalo expandiéndolo en el radar.'
+        addEntry('hermes', message)
+        voice.speak(buildSpokenText(message))
         return
       }
       addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+      voice.speak('')
     }
   }
 
@@ -189,14 +223,21 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
             'o usa los botones rápidos mientras el backend implementa POST /chat',
           { tone: 'warn' },
         )
+        // Sin texto que leer: el turno termina al instante para que el
+        // micrófono del modo llamada se reactive sin quedar colgado.
+        voice.speak('')
         return
       }
       addEntry('hermes', result.evaluation.ai_diagnosis, {
         evaluation: result.evaluation,
         eventLabel: result.label,
       })
+      // spoken_reply del contrato cuando el motor lo aporta; si no,
+      // locución saneada del diagnóstico.
+      voice.speak(buildSpokenText(result.evaluation.ai_diagnosis, result.evaluation))
     } catch (cause) {
       addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+      voice.speak('')
     }
   }
 
@@ -220,6 +261,9 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
         evaluation,
         eventLabel: evaluation !== undefined ? (intentLabel ?? 'CHAT_COPILOT') : intentLabel,
       })
+      // spoken_reply (extra hablado del motor) → locución; si no llega,
+      // se lee el reply saneado por el TTS (siempre activo por defecto).
+      voice.speak(buildSpokenText(data.reply, evaluation))
     } catch (cause) {
       if (cause instanceof HermesApiError && CHAT_UNAVAILABLE_STATUSES.has(cause.status)) {
         addEntry(
@@ -227,9 +271,12 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
           `POST /chat no disponible aún (HTTP ${cause.status}) · enrutando localmente a los endpoints reales…`,
           { tone: 'warn' },
         )
+        // runLocalFallback locuciona por sí mismo (éxito o fallo).
         await runLocalFallback(text)
       } else {
         addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+        // Turno sin audio: reactiva el micrófono si la llamada sigue abierta.
+        voice.speak('')
       }
     } finally {
       setThinking(false)
@@ -283,6 +330,7 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
         evaluation,
         eventLabel: `AUDIT_API · ${method}`,
       })
+      voice.speak(buildSpokenText(reply, evaluation))
     } catch (cause) {
       if (cause instanceof HermesApiError && CHAT_UNAVAILABLE_STATUSES.has(cause.status)) {
         addEntry(
@@ -290,9 +338,11 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
           `POST /audit-api no disponible aún (HTTP ${cause.status}) · reintentando como orden al copiloto…`,
           { tone: 'warn' },
         )
+        // runChatTurn locuciona el turno reintentado por sí mismo.
         await runChatTurn(order)
       } else {
         addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+        voice.speak('')
       }
     } finally {
       // Idempotente con el finally de runChatTurn (reintento vía /chat).
@@ -334,12 +384,49 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
     void triggerHoneypot()
   }
 
+  /** Ayuda contextual del Push-to-Talk según la estrategia STT disponible. */
+  const micTitle =
+    voice.sttMode === 'unsupported'
+      ? 'este navegador no expone SpeechRecognition ni MediaRecorder: entrada de voz no disponible'
+      : voice.callMode
+        ? 'modo llamada activo: el micrófono se gestiona automáticamente (habla cuando Hermes termine)'
+        : voice.sttMode === 'native'
+          ? 'mantén pulsado y habla (es-MX) · suelta para enviar la orden'
+          : 'mantén pulsado y habla · al soltar, el audio se transcribe vía POST /voice/transcribe'
+
   return (
     <section className="panel panel--chat" aria-label="Consola de chat con Hermes">
       <header className="panel__header">
         <div className="panel__titles">
           <h1>HERMES://CHAT</h1>
           <p className="panel__sub">POST /chat · consola purple team</p>
+        </div>
+        <div className="voice-controls">
+          <button
+            type="button"
+            className={`btn btn--ghost voice-btn${voice.muted ? ' voice-btn--muted' : ''}`}
+            aria-pressed={!voice.muted}
+            onClick={voice.toggleMuted}
+            title={
+              voice.muted
+                ? 'voz silenciada: clic para que Hermes lea de nuevo cada respuesta'
+                : 'voz activa: Hermes lee cada respuesta en español (es-MX/es-ES, velocidad 1.05)'
+            }
+          >
+            <span
+              className={`voice-btn__dot${voice.muted ? '' : ' voice-btn__dot--on'}`}
+              aria-hidden="true"
+            />
+            {voice.muted ? 'activar voz' : 'silenciar voz'}
+          </button>
+          {voice.speaking && (
+            <p className="voice-live" aria-live="polite">
+              <i aria-hidden="true" />
+              <i aria-hidden="true" />
+              <i aria-hidden="true" />
+              <span>hermes hablando…</span>
+            </p>
+          )}
         </div>
         <LoginBar
           token={token}
@@ -400,6 +487,48 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
             placeholder="escribe una orden o pega código / JWT / URL…  (enter envía · shift+enter nueva línea)"
             spellCheck={false}
           />
+          <div className="composer__voice">
+            <button
+              type="button"
+              className={`btn btn--ghost mic-btn${voice.listening ? ' mic-btn--live' : ''}`}
+              disabled={
+                voice.sttMode === 'unsupported' || voice.callMode || thinking || voice.speaking
+              }
+              aria-pressed={voice.listening}
+              title={micTitle}
+              onPointerDown={(event) => {
+                // Sin preventDefault el foco saltaría del compositor al botón.
+                event.preventDefault()
+                voice.startListening()
+              }}
+              onPointerUp={() => voice.stopListening()}
+              onPointerCancel={() => voice.cancelListening()}
+              onPointerLeave={() => voice.cancelListening()}
+              onKeyDown={(event) => {
+                if ((event.key === ' ' || event.key === 'Enter') && !event.repeat) {
+                  event.preventDefault()
+                  voice.startListening()
+                }
+              }}
+              onKeyUp={(event) => {
+                if (event.key === ' ' || event.key === 'Enter') {
+                  event.preventDefault()
+                  voice.stopListening()
+                }
+              }}
+            >
+              {voice.listening ? '● escuchando' : 'mic'}
+            </button>
+            <button
+              type="button"
+              className={`btn btn--ghost call-btn${voice.callMode ? ' call-btn--on' : ''}`}
+              aria-pressed={voice.callMode}
+              onClick={voice.toggleCallMode}
+              title="modo llamada: Hermes escucha, responde en voz alta y vuelve a escuchar al terminar"
+            >
+              {voice.callMode ? '◉ modo llamada' : 'modo llamada'}
+            </button>
+          </div>
           <button
             type="submit"
             className="btn btn--primary composer__send"

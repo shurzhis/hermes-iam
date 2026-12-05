@@ -11,7 +11,9 @@ hostil por definición. El endpoint NUNCA devuelve claves:
    (su nodo persist_result) como el fallback del ``engine_client`` persisten
    ``TelemetryLog`` + ``SecurityFinding`` ANTES de responder.
 3. Responde 403 con un cuerpo que simula un endpoint real mal autenticado,
-   sin revelar que es un honeypot.
+   sin revelar que es un honeypot. Incluye ``spoken_reply`` (la variante
+   hablada del error, igual de creíble) para que la consola de voz pueda
+   leerlo en alta voz sin romper el señuelo.
 
 Revocación de sesiones: con el modelo actual no existe ``ActiveSession``; la
 revocación la aplica el motor desactivando al usuario en BLOCK_AND_REVOKE
@@ -25,10 +27,9 @@ import logging
 import os
 from secrets import compare_digest
 
-from django.http import HttpRequest
+from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.utils import timezone
 from ninja import Router
-from ninja.errors import HttpError
 
 from iam.engine_client import EVENT_HONEYPOT, evaluate_iam_event_safe
 from iam.utils import client_ip
@@ -44,6 +45,11 @@ HONEYTOKEN_CANARY = os.getenv(
 
 #: Cabeceras donde se acepta el canario (la primera coincide con JWT Bearer).
 _CANARY_HEADERS = ("Authorization", "X-Api-Key", "X-Api-Token", "X-Admin-Token", "X-Auth-Token")
+
+#: Mensaje de error creíble de un endpoint real mal autenticado.
+HONEYPOT_DETAIL = "Authentication credentials were not provided."
+#: Variante hablada (TTS) del mismo error: sigue sin revelar el señuelo.
+HONEYPOT_SPOKEN_REPLY = "Credenciales de autenticación no proporcionadas. Acceso denegado."
 
 
 def _find_canary(request: HttpRequest) -> tuple[bool, str | None]:
@@ -65,10 +71,11 @@ def _find_canary(request: HttpRequest) -> tuple[bool, str | None]:
     summary="Endpoint señuelo (siempre 403)",
     description=(
         "Recurso ficticio de claves de administración. Cualquier acceso se "
-        "registra como hallazgo de seguridad antes de responder 403."
+        "registra como hallazgo de seguridad antes de responder 403 con "
+        "{detail, spoken_reply}."
     ),
 )
-async def honeypot_admin_keys(request: HttpRequest) -> None:
+async def honeypot_admin_keys(request: HttpRequest) -> HttpResponse:
     source_ip = client_ip(request)
     user_agent = request.headers.get("User-Agent", "")
     canary_used, canary_header = _find_canary(request)
@@ -86,8 +93,15 @@ async def honeypot_admin_keys(request: HttpRequest) -> None:
     # siempre ANTES de responder.
     await evaluate_iam_event_safe(EVENT_HONEYPOT, payload)
 
-    # Señuelo: mensaje creíble de endpoint real mal autenticado.
-    raise HttpError(403, "Authentication credentials were not provided.")
+    # Señuelo: mensaje creíble de endpoint real mal autenticado, con su
+    # variante hablada para la consola de voz.
+    return JsonResponse(
+        {
+            "detail": HONEYPOT_DETAIL,
+            "spoken_reply": HONEYPOT_SPOKEN_REPLY,
+        },
+        status=403,
+    )
 
 
-__all__ = ["HONEYTOKEN_CANARY", "router"]
+__all__ = ["HONEYTOKEN_CANARY", "HONEYPOT_DETAIL", "HONEYPOT_SPOKEN_REPLY", "router"]

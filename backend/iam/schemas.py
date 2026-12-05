@@ -46,6 +46,13 @@ class AuditCodeOut(Schema):
     ai_diagnosis: str
     remediation: str | None = None
     alert_dispatched: bool
+    spoken_reply: str = Field(
+        ...,
+        description=(
+            "Respuesta hablada (TTS): la del motor si la aporta o un "
+            "fallback limpio determinista construido aquí."
+        ),
+    )
 
 
 class AuditApiIn(Schema):
@@ -159,6 +166,13 @@ class AuditApiOut(Schema):
             "seguridad, redirecciones, errores verbosos)."
         ),
     )
+    spoken_reply: str = Field(
+        ...,
+        description=(
+            "Respuesta hablada (TTS): la del motor si la aporta o un "
+            "fallback limpio determinista construido aquí."
+        ),
+    )
 
 
 class AuditLinuxIn(Schema):
@@ -181,6 +195,13 @@ class AuditLinuxOut(Schema):
     ai_diagnosis: str
     remediation: str | None = None
     alert_dispatched: bool
+    spoken_reply: str = Field(
+        ...,
+        description=(
+            "Respuesta hablada (TTS): la del motor si la aporta o un "
+            "fallback limpio determinista construido aquí."
+        ),
+    )
 
 
 class AuditCloudIn(Schema):
@@ -201,6 +222,13 @@ class AuditCloudOut(Schema):
     ai_diagnosis: str
     remediation: str | None = None
     alert_dispatched: bool
+    spoken_reply: str = Field(
+        ...,
+        description=(
+            "Respuesta hablada (TTS): la del motor si la aporta o un "
+            "fallback limpio determinista construido aquí."
+        ),
+    )
 
 
 class TelemetryOut(Schema):
@@ -261,12 +289,31 @@ class ChatOut(Schema):
 
     ``evaluation`` solo aparece cuando el turno produjo una evaluación con
     contenido (una auditoría ejecutada desde el chat o el análisis del motor
-    sobre el mensaje); es ``null`` en conversación simple.
+    sobre el mensaje); es ``null`` en conversación simple. ``spoken_reply``
+    es la versión hablada (TTS) del turno: la del motor si la aporta, la
+    del auditor ejecutado, o la del propio ``reply`` condensada.
     """
 
     reply: str
     intent: str
     evaluation: ChatEvaluationOut | None = None
+    spoken_reply: str = Field(
+        ...,
+        description=(
+            "Respuesta hablada (TTS) del turno: la del motor si la aporta "
+            "o un fallback limpio determinista."
+        ),
+    )
+
+
+class VoiceTranscribeOut(Schema):
+    """Respuesta de POST /voice/transcribe (alias /api/iam/voice/transcribe).
+
+    El audio viaja en memoria hacia Groq Whisper y jamás se guarda; solo se
+    devuelve el texto transcrito.
+    """
+
+    text: str = Field(..., description="Transcripción del audio (language=es).")
 
 
 __all__ = [
@@ -285,4 +332,5 @@ __all__ = [
     "LoginOut",
     "TelemetryListOut",
     "TelemetryOut",
+    "VoiceTranscribeOut",
 ]

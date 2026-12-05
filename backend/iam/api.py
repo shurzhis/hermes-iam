@@ -15,6 +15,14 @@ Montada en la raíz de ``core.urls``. Endpoints:
 - POST /api/iam/chat        — copiloto conversacional (alias /chat) que
                               evalúa el turno con CHAT_COPILOT y ejecuta
                               auditorías según la intención del mensaje.
+- POST /voice/transcribe    — voz a texto con Groq Whisper (también
+                              /api/iam/voice/transcribe; audio efímero).
+
+
+Las respuestas de chat, las auditorías y el señuelo exponen siempre
+``spoken_reply``: la versión hablada (TTS) del resultado — la del motor si
+la aporta o un fallback limpio determinista (``iam.spoken``) — pensada
+para la consola de voz Purple Team.
 
 
 La evaluación de riesgo se delega a ``hermes_engine.graph.evaluate_iam_event``
@@ -33,6 +41,7 @@ from iam.routers import audit_linux as audit_linux_router
 from iam.routers import chat as chat_router
 from iam.routers import honeypot as honeypot_router
 from iam.routers import telemetry as telemetry_router
+from iam.routers import voice as voice_router
 
 api = NinjaAPI(
     title="Hermes IAM API",
@@ -45,8 +54,8 @@ api = NinjaAPI(
 
 # Routers montados en la raíz: /login, /honeypot/admin-keys, /telemetry,
 # /audit-api (alias /api/iam/audit-api), /api/iam/audit-code,
-# /api/iam/audit-linux, /api/iam/audit-cloud y el copiloto /api/iam/chat
-# (alias /chat).
+# /api/iam/audit-linux, /api/iam/audit-cloud, el copiloto /api/iam/chat
+# (alias /chat) y /voice/transcribe (alias /api/iam/voice/transcribe).
 api.add_router("", auth_router.router)
 api.add_router("", honeypot_router.router)
 api.add_router("", telemetry_router.router)
@@ -55,5 +64,6 @@ api.add_router("", audit_code_router.router)
 api.add_router("", audit_linux_router.router)
 api.add_router("", audit_cloud_router.router)
 api.add_router("", chat_router.router)
+api.add_router("", voice_router.router)
 
 __all__ = ["api"]

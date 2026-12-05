@@ -33,6 +33,15 @@ export interface HermesEvaluation {
   ai_diagnosis: string
   remediation: string | null
   alert_dispatched: boolean
+  /**
+   * EXTRA OPCIONAL fuera del contrato de 7 llaves: el motor la añade en
+   * `contract_result` (backend/hermes_engine/auditors/chat_copilot.py →
+   * `build_spoken_reply`) como resumen hablado de tres frases sin
+   * Markdown ni código, pensado para el TTS de la consola. Las 7 llaves
+   * de CONTRACTS.md NO cambian; si el backend aún no la expone, el hook
+   * de voz sintetiza la locución desde `reply`/`ai_diagnosis`.
+   */
+  spoken_reply?: string | null
 }
 
 /* ---------- POST /login (LoginIn / LoginOut) ---------- */
@@ -182,4 +191,20 @@ export interface AuditApiPayload {
 export interface AuditApiResponse extends Partial<HermesEvaluation> {
   reply?: string
   evaluation?: Partial<HermesEvaluation> | null
+}
+
+/* ---------- POST /voice/transcribe (fallback STT MediaRecorder) ---------- */
+
+/**
+ * POST /voice/transcribe — audio del micrófono (MediaRecorder) → texto.
+ *
+ * Contrato propuesto desde el frontend (backend montará el router bajo
+ * el proxy /voice): multipart/form-data con el blob en `audio` y el
+ * idioma (`language`, es-MX). Respuesta tolerante a las dos formas
+ * plausibles mientras se fija el esquema definitivo — el hook de voz
+ * normaliza `text` ?? `transcript`.
+ */
+export interface VoiceTranscribeResponse {
+  text?: string | null
+  transcript?: string | null
 }

@@ -6,6 +6,7 @@ from typing import Any
 
 from langgraph.graph import END, START, StateGraph
 
+from hermes_engine.auditors.chat_copilot import build_spoken_reply
 from hermes_engine.nodes import (
     IAMState,
     api_audit_node,
@@ -106,14 +107,20 @@ iam_graph = _build_graph()
 
 
 def _unsupported_event_result(event_type: str) -> dict[str, Any]:
+    remediation = "No ejecutar acciones automáticas hasta habilitar el flujo de auditoría."
     return {
         "decision": "REQUIRE_MFA",
         "risk_score": 50.0,
         "attack_detected": False,
         "attack_type": None,
         "ai_diagnosis": f"El flujo {event_type} todavía no está implementado.",
-        "remediation": "No ejecutar acciones automáticas hasta habilitar el flujo de auditoría.",
+        "remediation": remediation,
         "alert_dispatched": False,
+        "spoken_reply": build_spoken_reply(
+            decision="REQUIRE_MFA",
+            risk_score=50.0,
+            remediation=remediation,
+        ),
     }
 
 
@@ -121,7 +128,7 @@ async def evaluate_iam_event(
     event_type: str,
     payload: dict,
 ) -> dict:
-    """Evalúa eventos soportados y devuelve exactamente el contrato IAM público."""
+    """Devuelve las siete claves del contrato IAM más ``spoken_reply``."""
     requested_event = event_type.strip().upper()
     normalized_event = _EVENT_ALIASES.get(requested_event, requested_event)
     if normalized_event not in _SUPPORTED_EVENTS:
@@ -138,6 +145,16 @@ async def evaluate_iam_event(
         "ai_diagnosis": result["ai_diagnosis"],
         "remediation": result.get("remediation"),
         "alert_dispatched": bool(result.get("alert_dispatched", False)),
+        "spoken_reply": str(
+            result.get("spoken_reply")
+            or build_spoken_reply(
+                decision=result["decision"],
+                risk_score=result["risk_score"],
+                attack_detected=bool(result["attack_detected"]),
+                attack_type=result.get("attack_type"),
+                remediation=result.get("remediation"),
+            )
+        ),
     }
 
 

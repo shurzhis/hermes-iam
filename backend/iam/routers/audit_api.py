@@ -49,6 +49,7 @@ from iam.engine_client import (
 )
 from iam.models import SecurityFinding, TelemetryLog
 from iam.schemas import AuditApiIn, AuditApiOut
+from iam.spoken import spoken_fallback
 from iam.utils import client_ip
 
 logger = logging.getLogger(__name__)
@@ -452,7 +453,9 @@ async def audit_api(request: HttpRequest, data: AuditApiIn) -> AuditApiOut:
     elif finding is not None:
         await _redact_stored_findings(telemetry)
 
-    # 5) Respuesta: contrato del motor + observaciones del sondeo.
+    # 5) Respuesta: contrato del motor + observaciones del sondeo. La voz
+    #    del motor (si la aporta) pasa por el redactor y el fallback habla
+    #    únicamente de textos ya saneados.
     return AuditApiOut(
         decision=result["decision"],
         risk_score=result["risk_score"],
@@ -463,6 +466,13 @@ async def audit_api(request: HttpRequest, data: AuditApiIn) -> AuditApiOut:
         alert_dispatched=result["alert_dispatched"],
         status_code=status_code,
         probe_findings=probe_findings,
+        spoken_reply=_redact_sensitive_text(result.get("spoken_reply"))
+        or spoken_fallback(
+            result,
+            label="Auditoría de endpoint",
+            attack_type=attack_type,
+            ai_diagnosis=ai_diagnosis,
+        ),
     )
 
 

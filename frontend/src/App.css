@@ -476,6 +476,135 @@ textarea:focus {
   align-self: stretch;
 }
 
+/* ---------- Voz: TTS + micrófono + modo llamada (useHermesVoice) ---------- */
+
+/* Botón "silenciar voz" + indicador de locución, en la cabecera. */
+.voice-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-top: 8px;
+}
+
+.voice-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.voice-btn__dot {
+  width: 7px;
+  height: 7px;
+  border: 1px solid rgba(0, 255, 65, 0.4);
+  border-radius: 50%;
+  background: transparent;
+}
+
+/* TTS activo: punto verde pulsante. */
+.voice-btn__dot--on {
+  border-color: var(--green);
+  background: var(--green);
+  box-shadow: 0 0 7px rgba(0, 255, 65, 0.8);
+  animation: voice-pulse 1.6s ease-in-out infinite;
+}
+
+.voice-btn--muted {
+  color: var(--text-dim);
+}
+
+/* Indicador "hermes hablando…": ecualizador de tres barras. */
+.voice-live {
+  display: flex;
+  align-items: flex-end;
+  gap: 2px;
+  margin: 0;
+  font-size: 11px;
+  letter-spacing: 0.6px;
+  color: var(--green);
+  text-shadow: 0 0 7px rgba(0, 255, 65, 0.45);
+}
+
+.voice-live i {
+  display: inline-block;
+  width: 3px;
+  height: 10px;
+  background: var(--green);
+  box-shadow: 0 0 6px rgba(0, 255, 65, 0.6);
+  animation: voice-eq 0.9s ease-in-out infinite;
+}
+
+.voice-live i:nth-child(2) {
+  animation-delay: 0.18s;
+}
+
+.voice-live i:nth-child(3) {
+  animation-delay: 0.36s;
+}
+
+.voice-live span {
+  margin-left: 6px;
+}
+
+/* Botonera de voz junto al textarea: Push-to-Talk + modo llamada. */
+.composer__voice {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 6px;
+  align-self: stretch;
+}
+
+.mic-btn {
+  /* Push-to-Talk táctil: sin gestos de scroll que rompan la captura. */
+  touch-action: none;
+  user-select: none;
+}
+
+.mic-btn--live {
+  border-color: var(--green);
+  background: rgba(0, 255, 65, 0.14);
+  color: var(--green-bright);
+  box-shadow: 0 0 12px rgba(0, 255, 65, 0.35);
+  animation: voice-pulse 1.2s ease-in-out infinite;
+}
+
+.call-btn {
+  letter-spacing: 0.4px;
+}
+
+.call-btn--on {
+  border-color: var(--green);
+  background: rgba(0, 255, 65, 0.12);
+  color: var(--green);
+  box-shadow: 0 0 9px rgba(0, 255, 65, 0.25);
+  text-shadow: 0 0 6px rgba(0, 255, 65, 0.5);
+}
+
+@keyframes voice-eq {
+  0%,
+  100% {
+    height: 4px;
+    opacity: 0.55;
+  }
+
+  50% {
+    height: 12px;
+    opacity: 1;
+  }
+}
+
+@keyframes voice-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+
+  50% {
+    opacity: 0.45;
+  }
+}
+
 /* ---------- Evaluación de Hermes (7 llaves, CONTRACTS.md) ---------- */
 
 .eval {

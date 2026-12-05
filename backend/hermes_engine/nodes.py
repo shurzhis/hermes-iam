@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from hermes_engine.auditors.api_endpoint import audit_api_endpoint
 from hermes_engine.auditors.chat_copilot import (
+    build_spoken_reply,
     execute_copilot_plan,
     message_from_payload,
     safe_copilot_plan,
@@ -58,6 +59,7 @@ class IAMState(TypedDict, total=False):
     ai_diagnosis: str
     remediation: str | None
     alert_dispatched: bool
+    spoken_reply: str
     copilot_intent: str
 
 
@@ -68,6 +70,19 @@ class LLMAssessment(BaseModel):
     attack_type: str | None = None
     ai_diagnosis: str = Field(min_length=1)
     remediation: str | None = None
+
+
+def _with_spoken_reply(result: Mapping[str, Any]) -> IAMState:
+    """Añade el octavo campo sin modificar ninguno de los siete originales."""
+    data = dict(result)
+    data["spoken_reply"] = build_spoken_reply(
+        decision=str(data.get("decision") or "REQUIRE_MFA"),
+        risk_score=data.get("risk_score", 50.0),
+        attack_detected=bool(data.get("attack_detected", False)),
+        attack_type=data.get("attack_type"),
+        remediation=data.get("remediation"),
+    )
+    return data
 
 
 def _safe_payload(value: Any, key: str = "") -> Any:
@@ -178,7 +193,7 @@ def fast_login_node(state: IAMState) -> IAMState:
     distance = state["behavior_distance"]
     if distance is None:  # Protege el invariante aunque el nodo se invoque aislado.
         raise ValueError("La ruta rápida requiere una distancia coseno válida.")
-    return {
+    return _with_spoken_reply({
         "decision": "ALLOW",
         "risk_score": round(max(0.0, distance * 100.0), 2),
         "attack_detected": False,
@@ -189,7 +204,7 @@ def fast_login_node(state: IAMState) -> IAMState:
         ),
         "remediation": None,
         "alert_dispatched": False,
-    }
+    })
 
 
 async def honeypot_context_node(state: IAMState) -> IAMState:
@@ -329,7 +344,9 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
         logger.exception("Falló el análisis LLM; se aplicará la política local.")
         assessment = _fallback_assessment(state)
 
-    return _apply_guardrails(state, assessment).model_dump()
+    return _with_spoken_reply(
+        _apply_guardrails(state, assessment).model_dump()
+    )
 
 
 _AUDIT_SEVERITY_RISK = {
@@ -351,7 +368,7 @@ async def code_audit_node(state: IAMState) -> IAMState:
     )
     findings = await audit_code(str(raw_content))
     if not findings:
-        return {
+        return _with_spoken_reply({
             "user": None,
             "behavior_anomaly": False,
             "decision": "ALLOW",
@@ -365,7 +382,7 @@ async def code_audit_node(state: IAMState) -> IAMState:
             ),
             "remediation": None,
             "alert_dispatched": False,
-        }
+        })
 
     ranked = sorted(
         findings,
@@ -391,7 +408,7 @@ async def code_audit_node(state: IAMState) -> IAMState:
     ]
     if len(ranked) > 10:
         diagnosis_items.append(f"y {len(ranked) - 10} hallazgos adicionales")
-    return {
+    return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
         "decision": decision,
@@ -402,37 +419,37 @@ async def code_audit_node(state: IAMState) -> IAMState:
         "remediation": build_code_remediation(ranked)
         + (f"\n\n{owasp_guidance}" if owasp_guidance else ""),
         "alert_dispatched": False,
-    }
+    })
 
 
 async def api_audit_node(state: IAMState) -> IAMState:
     """Evalúa endpoints/backend y delega persistencia/alertas al nodo común."""
     result = await audit_api_endpoint(state["payload"])
-    return {
+    return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
         **result,
-    }
+    })
 
 
 async def cloud_audit_node(state: IAMState) -> IAMState:
     """Evalúa JSON CLI multi-cloud y delega persistencia/alertas al nodo común."""
     result = await audit_cloud(state["payload"])
-    return {
+    return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
         **result,
-    }
+    })
 
 
 async def linux_audit_node(state: IAMState) -> IAMState:
     """Evalúa Linux y delega persistencia/alertas al nodo común."""
     result = await audit_linux(state["payload"])
-    return {
+    return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
         **result,
-    }
+    })
 
 
 async def chat_copilot_node(state: IAMState) -> IAMState:
@@ -445,13 +462,13 @@ async def chat_copilot_node(state: IAMState) -> IAMState:
     parameters = plan.get("parameters")
     if isinstance(parameters, Mapping) and "simulated" in parameters:
         safe_payload["copilot_simulated"] = parameters["simulated"]
-    return {
+    return _with_spoken_reply({
         "payload": safe_payload,
         "user": None,
         "behavior_anomaly": False,
         "copilot_intent": str(plan.get("intent") or "CLARIFY"),
         **result,
-    }
+    })
 
 
 def _severity(risk_score: float) -> str:
@@ -534,7 +551,16 @@ async def persist_result_node(state: IAMState) -> IAMState:
             finding.alert_dispatched = True
             await finding.asave(update_fields=["alert_dispatched"])
 
-    return {"alert_dispatched": alert_dispatched}
+    return {
+        "alert_dispatched": alert_dispatched,
+        "spoken_reply": build_spoken_reply(
+            decision=decision,
+            risk_score=risk_score,
+            attack_detected=attack_detected,
+            attack_type=attack_type,
+            remediation=remediation,
+        ),
+    }
 
 
 __all__ = [

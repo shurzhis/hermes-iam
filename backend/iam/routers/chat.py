@@ -22,9 +22,10 @@ Flujo (100% asíncrono, ORM async):
      endpoints dedicados, registrando ``TelemetryLog``/``SecurityFinding``
      con correlación por ``audit_id`` y sin duplicar lo que el motor ya
      persistió.
-4. Responde ``{"reply", "intent", "evaluation"}``: ``evaluation`` es el
-   contrato de 7 claves de la auditoría ejecutada (o del análisis del
-   motor sobre el turno) y ``null`` en conversación simple degradada.
+4. Responde ``{"reply", "intent", "evaluation", "spoken_reply"}``:
+    ``evaluation`` es el contrato de 7 claves de la auditoría ejecutada (o
+    del análisis del motor sobre el turno) y ``null`` en conversación simple
+    degradada; ``spoken_reply`` es la versión hablada (TTS) del turno.
 
 Seguridad del canal (regla dura): NINGUNA contraseña ni token se guarda en
 BD. Toda copia persistida por ``iam`` (telemetría, hallazgos) pasa antes
@@ -56,6 +57,7 @@ from iam.engine_client import (
 from iam.models import SecurityFinding, TelemetryLog, User
 from iam.schemas import ChatEvaluationOut, ChatIn, ChatOut
 from iam.security import decode_access_token
+from iam.spoken import clean_spoken_text, spoken_fallback
 from iam.utils import client_ip
 
 logger = logging.getLogger(__name__)
@@ -713,12 +715,32 @@ async def chat_copilot(request: HttpRequest, data: ChatIn) -> ChatOut:
     else:
         evaluation = None
 
+    # 5) Respuesta {reply, intent, evaluation, spoken_reply}: la versión
+    #    hablada prioriza la del motor (redactada con los literales del
+    #    mensaje), luego la del auditor ejecutado y, por último, el propio
+    #    ``reply`` condensado. El fallback habla solo de textos saneados
+    #    (``evaluation`` ya pasó por el redactor).
+    reply = _compose_reply(
+        intent, chat_result, audit_result, data.simulated, engine_owns_turn, literals
+    )
+    spoken_reply = _redact_sensitive_text(chat_result.get("spoken_reply"), literals)
+    if not spoken_reply and audit_result is not None:
+        spoken_reply = _redact_sensitive_text(
+            audit_result.get("spoken_reply"), literals
+        )
+    spoken_reply = (
+        spoken_reply
+        or clean_spoken_text(reply)
+        or spoken_fallback(
+            evaluation if evaluation is not None else chat_result,
+            label="Evaluación del turno",
+        )
+    )
     return ChatOut(
-        reply=_compose_reply(
-            intent, chat_result, audit_result, data.simulated, engine_owns_turn, literals
-        ),
+        reply=reply,
         intent=intent,
         evaluation=ChatEvaluationOut(**evaluation) if evaluation is not None else None,
+        spoken_reply=spoken_reply,
     )
 
 

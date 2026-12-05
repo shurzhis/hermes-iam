@@ -18,6 +18,11 @@ Cubierto:
   redacción de cabeceras/URL/body (jamás tokens en BD), motor API_AUDIT con
   URL+contexto, bloqueo de metadata de nube, sobrescritura saneada de la
   telemetría del motor y visibilidad en GET /telemetry.
+- spoken_reply: todas las respuestas (chat, auditorías, señuelo 403) hablan
+  con un fallback limpio determinista; la clave del motor gana si la aporta.
+- POST /voice/transcribe (alias /api/iam/voice/transcribe): Groq Whisper
+  whisper-large-v3-turbo con language=es, bearer GROQ_API_KEY, audio
+  efímero (nada en BD), validaciones 413/422/503 y degradación 502.
 - POST /api/iam/chat (alias /chat): conversación sin evaluación ni telemetría;
   Bearer opcional (401 si es inválido); JWT->CODE_AUDIT con el token
   redactado en BD y en la respuesta; cloud/linux simulados desde el chat;
@@ -29,8 +34,10 @@ Cubierto:
 - CORS: preflight para http://localhost:5173 (rama sync y async del middleware).
 """
 
-from unittest.mock import AsyncMock, patch
+import os
+from unittest.mock import AsyncMock, MagicMock, patch
 
+from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import AsyncClient, Client, TestCase
 
 from iam import engine_client
@@ -744,6 +751,288 @@ class ApiAuditEndpointTests(TestCase):
             headers={"Authorization": f"Bearer {token}"},
         )
         self.assertEqual(response.json()["count"], 0)
+
+
+class SpokenReplyContractTests(ForceFallbackMixin, TestCase):
+    """Todas las respuestas hablan: ``spoken_reply`` siempre presente y limpia.
+
+    Limpia significa apta para TTS: sin Markdown (vallas de código, énfasis,
+    enlaces), sin URLs y en una sola línea, con longitud acotada. La clave
+    opcional que aporta el motor (``spoken_reply``) gana sobre el fallback.
+    """
+
+    _ENGINE_RESULT = {
+        "decision": "REQUIRE_MFA",
+        "risk_score": 45.0,
+        "attack_detected": False,
+        "attack_type": None,
+        "ai_diagnosis": (
+            "Diagnóstico de prueba con URL https://evil.invalid/x y valla "
+            "```bash\nwhoami\n```."
+        ),
+        "remediation": None,
+        "alert_dispatched": False,
+        "persisted_by_engine": False,
+    }
+
+    def _assert_spoken(self, spoken: str) -> None:
+        self.assertTrue(spoken, msg="spoken_reply no puede venir vacío")
+        self.assertNotIn("```", spoken)
+        self.assertNotIn("https://", spoken)
+        self.assertNotIn("\n", spoken)
+        self.assertLessEqual(len(spoken), 600)
+
+    async def test_audit_endpoints_always_speak(self):
+        cases = (
+            (
+                "/api/iam/audit-code",
+                "iam.routers.audit_code.evaluate_iam_event_safe",
+                {"code": "print('inseguro')"},
+            ),
+            (
+                "/audit-api",
+                "iam.routers.audit_api.evaluate_iam_event_safe",
+                {"url": "http://127.0.0.1:9/api", "method": "GET"},
+            ),
+            (
+                "/api/iam/audit-linux",
+                "iam.routers.audit_linux.evaluate_iam_event_safe",
+                {"host": "10.0.0.5", "username": "auditor", "password": "SecretPass!", "simulated": True},
+            ),
+            (
+                "/api/iam/audit-cloud",
+                "iam.routers.audit_cloud.evaluate_iam_event_safe",
+                {"provider": "AWS", "simulated": True},
+            ),
+        )
+        client = AsyncClient()
+        for path, target, payload in cases:
+            with self.subTest(endpoint=path):
+                with patch(target, new_callable=AsyncMock) as evaluate_mock:
+                    evaluate_mock.return_value = dict(self._ENGINE_RESULT)
+                    response = await client.post(
+                        path, payload, content_type="application/json"
+                    )
+                self.assertEqual(response.status_code, 200, msg=response.content)
+                spoken = response.json()["spoken_reply"]
+                self._assert_spoken(spoken)
+                self.assertIn("decisión del motor", spoken.lower())
+
+    @patch("iam.routers.audit_code.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_engine_spoken_reply_wins_in_audits(self, evaluate_mock):
+        evaluate_mock.return_value = {
+            **self._ENGINE_RESULT,
+            "spoken_reply": "El motor dicta su propio diagnóstico hablado.",
+        }
+        response = await AsyncClient().post(
+            "/api/iam/audit-code", {"code": "x = 1"}, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        self.assertEqual(
+            response.json()["spoken_reply"],
+            "El motor dicta su propio diagnóstico hablado.",
+        )
+
+    @patch("iam.routers.chat.evaluate_chat_copilot", new_callable=AsyncMock)
+    async def test_chat_always_speaks_the_cleaned_reply(self, chat_mock):
+        chat_mock.return_value = {
+            **self._ENGINE_RESULT,
+            "decision": "ALLOW",
+            "chat_reply": (
+                "Te leo con ### Markdown y https://enlace.invalid para "
+                "probar la limpieza."
+            ),
+            "chat_intent": "chat",
+            "spoken_reply": None,
+            "engine_invoked": True,
+            "persisted_by_engine": True,
+        }
+        response = await AsyncClient().post(
+            "/chat", {"message": "hola"}, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        spoken = response.json()["spoken_reply"]
+        self._assert_spoken(spoken)
+        self.assertEqual(
+            spoken, "Te leo con Markdown y para probar la limpieza."
+        )
+
+    @patch("iam.routers.chat.evaluate_chat_copilot", new_callable=AsyncMock)
+    async def test_engine_spoken_reply_wins_in_chat(self, chat_mock):
+        chat_mock.return_value = {
+            "decision": "ALLOW",
+            "risk_score": 5.0,
+            "attack_detected": False,
+            "attack_type": None,
+            "ai_diagnosis": "Turno benigno.",
+            "remediation": None,
+            "alert_dispatched": False,
+            "chat_reply": "Respuesta textual del motor.",
+            "chat_intent": "chat",
+            "spoken_reply": "El motor ya trae su propia voz.",
+            "engine_invoked": True,
+            "persisted_by_engine": True,
+        }
+        response = await AsyncClient().post(
+            "/chat", {"message": "hola"}, content_type="application/json"
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        self.assertEqual(
+            response.json()["spoken_reply"], "El motor ya trae su propia voz."
+        )
+
+    async def test_honeypot_403_speaks_without_revealing_the_decoy(self):
+        response = await AsyncClient().get("/honeypot/admin-keys")
+        self.assertEqual(response.status_code, 403)
+        body = response.json()
+        self.assertEqual(
+            body["detail"], "Authentication credentials were not provided."
+        )
+        spoken = body["spoken_reply"]
+        self._assert_spoken(spoken)
+        self.assertNotIn("honeypot", spoken.lower())
+        self.assertNotIn("señuelo", spoken.lower())
+        # La persistencia previa a la respuesta sigue intacta (fallback).
+        self.assertEqual(await TelemetryLog.objects.acount(), 1)
+
+
+class VoiceTranscribeEndpointTests(TestCase):
+    """POST /voice/transcribe (alias /api/iam/voice/transcribe): Groq Whisper."""
+
+    @staticmethod
+    def _audio(
+        content: bytes = b"fake-audio-bytes",
+        name: str = "nota.webm",
+        content_type: str = "audio/webm",
+    ) -> SimpleUploadedFile:
+        return SimpleUploadedFile(name, content, content_type=content_type)
+
+    @patch("iam.routers.voice._groq_transcribe", new_callable=AsyncMock)
+    async def test_transcribes_via_both_paths_without_persisting(self, groq_mock):
+        groq_mock.return_value = "audita la nube, por favor"
+        client = AsyncClient()
+        bodies = []
+        for path in ("/voice/transcribe", "/api/iam/voice/transcribe"):
+            with self.subTest(path=path):
+                response = await client.post(path, {"audio": self._audio()})
+                self.assertEqual(response.status_code, 200, msg=response.content)
+                bodies.append(response.json())
+        self.assertEqual(bodies[0], bodies[1])
+        self.assertEqual(bodies[0], {"text": "audita la nube, por favor"})
+        # El audio es efímero: nada en BD (la transcripción no es evento
+        # del contrato) y el contenido/filename viajan tal cual a Groq.
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+        self.assertEqual(groq_mock.await_count, 2)
+        content, filename, content_type = groq_mock.await_args.args
+        self.assertEqual(content, b"fake-audio-bytes")
+        self.assertEqual(filename, "nota.webm")
+        self.assertEqual(content_type, "audio/webm")
+
+    async def test_requires_audio_field(self):
+        response = await AsyncClient().post("/voice/transcribe", {})
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    async def test_rejects_non_audio_uploads(self):
+        client = AsyncClient()
+        response = await client.post(
+            "/voice/transcribe",
+            {
+                "audio": SimpleUploadedFile(
+                    "nota.txt", b"texto plano", content_type="text/plain"
+                )
+            },
+        )
+        self.assertEqual(response.status_code, 422)
+        # Blob sin extensión ni Content-Type de audio: formato desconocido.
+        response = await client.post(
+            "/voice/transcribe",
+            {"audio": SimpleUploadedFile("blob", b"0000", content_type="")},
+        )
+        self.assertEqual(response.status_code, 422)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    @patch("iam.routers.voice._groq_transcribe", new_callable=AsyncMock)
+    async def test_filename_defaults_from_content_type(self, groq_mock):
+        groq_mock.return_value = "texto transcrito"
+        response = await AsyncClient().post(
+            "/voice/transcribe",
+            {"audio": SimpleUploadedFile("blob", b"audio-bytes", content_type="audio/mp4")},
+        )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        self.assertEqual(groq_mock.await_args.args[1], "audio.m4a")
+
+    async def test_empty_audio_is_422(self):
+        response = await AsyncClient().post(
+            "/voice/transcribe", {"audio": self._audio(content=b"")}
+        )
+        self.assertEqual(response.status_code, 422)
+
+    async def test_rejects_oversized_audio(self):
+        # El corte por tamaño ocurre antes de leer el contenido completo.
+        with patch("iam.routers.voice._MAX_AUDIO_BYTES", 8):
+            response = await AsyncClient().post(
+                "/voice/transcribe", {"audio": self._audio(content=b"0" * 16)}
+            )
+        self.assertEqual(response.status_code, 413)
+
+    async def test_missing_groq_key_is_503(self):
+        with patch.dict(os.environ, {"GROQ_API_KEY": ""}):
+            response = await AsyncClient().post(
+                "/voice/transcribe", {"audio": self._audio()}
+            )
+        self.assertEqual(response.status_code, 503, msg=response.content)
+        self.assertIn("GROQ_API_KEY", response.json()["detail"])
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
+
+    @patch("iam.routers.voice.httpx.AsyncClient")
+    async def test_groq_receives_whisper_turbo_spanish_and_bearer(
+        self, client_cls
+    ):
+        mock_response = MagicMock()
+        mock_response.status_code = 200
+        mock_response.json.return_value = {"text": "hola desde groq"}
+        mock_client = AsyncMock()
+        mock_client.post.return_value = mock_response
+        client_cls.return_value.__aenter__.return_value = mock_client
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key-123"}):
+            response = await AsyncClient().post(
+                "/voice/transcribe", {"audio": self._audio()}
+            )
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        self.assertEqual(response.json(), {"text": "hola desde groq"})
+
+        call = mock_client.post.await_args
+        self.assertEqual(
+            call.args[0], "https://api.groq.com/openai/v1/audio/transcriptions"
+        )
+        self.assertEqual(call.kwargs["data"]["model"], "whisper-large-v3-turbo")
+        self.assertEqual(call.kwargs["data"]["language"], "es")
+        filename, content, content_type = call.kwargs["files"]["file"]
+        self.assertEqual(filename, "nota.webm")
+        self.assertEqual(content, b"fake-audio-bytes")
+        self.assertEqual(content_type, "audio/webm")
+        self.assertEqual(
+            call.kwargs["headers"]["Authorization"], "Bearer test-key-123"
+        )
+
+    @patch("iam.routers.voice.httpx.AsyncClient")
+    async def test_groq_error_degrades_to_502(self, client_cls):
+        mock_response = MagicMock()
+        mock_response.status_code = 400
+        mock_response.json.return_value = {"error": {"message": "bad file"}}
+        mock_client = AsyncMock()
+        mock_client.post.return_value = mock_response
+        client_cls.return_value.__aenter__.return_value = mock_client
+
+        with patch.dict(os.environ, {"GROQ_API_KEY": "test-key-123"}):
+            response = await AsyncClient().post(
+                "/voice/transcribe", {"audio": self._audio()}
+            )
+        self.assertEqual(response.status_code, 502, msg=response.content)
+        self.assertIn("400", response.json()["detail"])
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
 
 
 class ChatCopilotEndpointTests(ForceFallbackMixin, TestCase):

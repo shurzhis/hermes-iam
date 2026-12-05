@@ -8,6 +8,7 @@ from ninja import Router
 from iam.engine_client import evaluate_iam_event_safe, severity_from_risk
 from iam.models import SecurityFinding, TelemetryLog
 from iam.schemas import AuditCodeIn, AuditCodeOut
+from iam.spoken import spoken_fallback
 from iam.utils import client_ip
 
 router = Router()
@@ -91,6 +92,8 @@ async def audit_code(request: HttpRequest, data: AuditCodeIn) -> AuditCodeOut:
         ai_diagnosis=result["ai_diagnosis"],
         remediation=result["remediation"],
         alert_dispatched=result["alert_dispatched"],
+        spoken_reply=result.get("spoken_reply")
+        or spoken_fallback(result, label="Auditoría de código"),
     )
 
 

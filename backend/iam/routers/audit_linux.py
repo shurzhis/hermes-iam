@@ -16,6 +16,7 @@ from iam.engine_client import (
 )
 from iam.models import SecurityFinding, TelemetryLog
 from iam.schemas import AuditLinuxIn, AuditLinuxOut
+from iam.spoken import spoken_fallback
 from iam.utils import client_ip
 
 router = Router()
@@ -133,6 +134,15 @@ async def audit_linux(request: HttpRequest, data: AuditLinuxIn) -> AuditLinuxOut
         ai_diagnosis=ai_diagnosis,
         remediation=remediation,
         alert_dispatched=result["alert_dispatched"],
+        # La voz del motor pasa por el redactor de la contraseña; el
+        # fallback solo habla de textos ya saneados.
+        spoken_reply=_redact_password(result.get("spoken_reply"), password)
+        or spoken_fallback(
+            result,
+            label="Auditoría de identidad Linux",
+            attack_type=attack_type,
+            ai_diagnosis=ai_diagnosis,
+        ),
     )
 
 

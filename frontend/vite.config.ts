@@ -14,6 +14,8 @@ export default defineConfig({
       '/audit-linux': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/audit-cloud': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/audit-api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      '/voice': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      '/threat-intel': { target: 'http://127.0.0.1:8000', changeOrigin: true },
     },
   },
 })
