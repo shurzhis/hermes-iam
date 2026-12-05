@@ -73,7 +73,7 @@ class AuditCloudIn(Schema):
     """Alcance de POST /api/iam/audit-cloud."""
 
     provider: Literal["ALL", "AWS", "AZURE", "GCP"]
-    profile: str | None = Field(None, min_length=1, max_length=128)
+    profile: str | None = Field(None, max_length=128)
     simulated: bool = True
 
 

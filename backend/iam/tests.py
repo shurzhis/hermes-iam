@@ -13,6 +13,7 @@ Cubierto:
 - GET /honeypot/admin-keys: 403 + telemetría + hallazgo (con y sin canario).
 - GET /telemetry: 401 sin token, 401 con token inválido, 200 con datos.
 - POST /api/iam/audit-linux: evaluación, telemetría/hallazgo y redacción de clave.
+- POST /api/iam/audit-cloud: modo real, profile seguro y secreto AWS redactado.
 - Remediation multi-línea íntegra en auditorías y ambas rutas de telemetría.
 - CORS: preflight para http://localhost:5173 (rama sync y async del middleware).
 """
@@ -336,6 +337,162 @@ class LinuxAuditEndpointTests(TestCase):
         self.assertNotIn(secret, finding.ai_diagnosis)
         self.assertNotIn(secret, finding.remediation)
         self.assertIn("[REDACTED]", finding.ai_diagnosis)
+
+
+class CloudAuditEndpointTests(TestCase):
+    @patch("iam.routers.audit_cloud.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_real_aws_result_is_persisted_without_credentials(self, evaluate_mock):
+        access_key = "AKIAIOSFODNN7EXAMPLE"
+        secret_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"
+        session_token = "FQo" + "A" * 120
+        result = {
+            "decision": "BLOCK_AND_REVOKE",
+            "risk_score": 95.0,
+            "attack_detected": True,
+            "attack_type": f"AWS_ACCESS_KEY_EXPOSED:{access_key}",
+            "ai_diagnosis": (
+                f"AWS detectó exposición de {access_key}; "
+                f"aws_secret_access_key={secret_key}"
+            ),
+            "remediation": (
+                "Rota la credencial.\n"
+                f'aws_secret_access_key="{secret_key}"\n'
+                f"aws_session_token={session_token}\n"
+                "```bash\n"
+                "aws iam update-access-key --status Inactive\n"
+                "```\n"
+            ),
+            "alert_dispatched": False,
+        }
+
+        async def persist_engine_result(event_type, payload, **_kwargs):
+            telemetry = await TelemetryLog.objects.acreate(
+                event_type=event_type,
+                payload={
+                    **payload,
+                    "aws_secret_access_key": secret_key,
+                    "aws_session_token": session_token,
+                },
+                source_ip=payload["source_ip"],
+                user_agent=payload["user_agent"],
+                risk_score=result["risk_score"],
+                decision=result["decision"],
+                attack_detected=True,
+            )
+            await SecurityFinding.objects.acreate(
+                telemetry_log=telemetry,
+                event_type=event_type,
+                attack_type=result["attack_type"],
+                severity=SecurityFinding.Severity.CRITICAL,
+                risk_score=result["risk_score"],
+                ai_diagnosis=result["ai_diagnosis"],
+                remediation=result["remediation"],
+                source_ip=payload["source_ip"],
+                alert_dispatched=False,
+            )
+            return result
+
+        evaluate_mock.side_effect = persist_engine_result
+        response = await AsyncClient().post(
+            "/api/iam/audit-cloud",
+            {
+                "provider": "AWS",
+                "profile": "  prod-admin  ",
+                "simulated": False,
+                "aws_access_key_id": access_key,
+                "aws_secret_access_key": secret_key,
+                "aws_session_token": session_token,
+            },
+            content_type="application/json",
+            headers={"User-Agent": f"Hermes aws_session_token={session_token}"},
+        )
+
+        self.assertEqual(response.status_code, 200, msg=response.content)
+        body = response.json()
+        evaluate_mock.assert_awaited_once()
+        event_type, engine_payload = evaluate_mock.await_args.args
+        self.assertEqual(event_type, "CLOUD_AUDIT")
+        self.assertEqual(engine_payload["profile"], "prod-admin")
+        self.assertIs(engine_payload["simulated"], False)
+        self.assertNotIn("aws_access_key_id", engine_payload)
+        self.assertNotIn("aws_secret_access_key", engine_payload)
+        self.assertNotIn("aws_session_token", engine_payload)
+
+        self.assertEqual(await TelemetryLog.objects.acount(), 1)
+        self.assertEqual(await SecurityFinding.objects.acount(), 1)
+        telemetry = await TelemetryLog.objects.aget(event_type="CLOUD_AUDIT")
+        finding = await SecurityFinding.objects.aget(telemetry_log=telemetry)
+        self.assertEqual(telemetry.payload["profile"], "prod-admin")
+        self.assertIs(telemetry.payload["simulated"], False)
+        self.assertEqual(finding.severity, SecurityFinding.Severity.CRITICAL)
+        self.assertTrue(finding.attack_type.startswith("AWS_ACCESS_KEY_EXPOSED"))
+        self.assertIn("aws iam update-access-key --status Inactive\n", finding.remediation)
+        self.assertTrue(finding.remediation.endswith("```\n"))
+
+        telemetry_text = (
+            f"{telemetry.payload} {telemetry.user_agent} {telemetry.source_ip}"
+        )
+        finding_text = (
+            f"{finding.attack_type} {finding.ai_diagnosis} {finding.remediation}"
+        )
+        for secret in (access_key, secret_key, session_token):
+            self.assertNotIn(secret, str(engine_payload))
+            self.assertNotIn(secret, str(body))
+            self.assertNotIn(secret, telemetry_text)
+            self.assertNotIn(secret, finding_text)
+
+    @patch("iam.routers.audit_cloud.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_profile_is_optional_and_blank_is_normalized(self, evaluate_mock):
+        evaluate_mock.return_value = {
+            "decision": "ALLOW",
+            "risk_score": 0.0,
+            "attack_detected": False,
+            "attack_type": None,
+            "ai_diagnosis": "Sin hallazgos.",
+            "remediation": None,
+            "alert_dispatched": False,
+        }
+        client = AsyncClient()
+
+        for profile_data in ({}, {"profile": None}, {"profile": "   "}):
+            with self.subTest(profile=profile_data.get("profile", "omitted")):
+                response = await client.post(
+                    "/api/iam/audit-cloud",
+                    {"provider": "AWS", "simulated": False, **profile_data},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 200)
+                engine_payload = evaluate_mock.await_args.args[1]
+                self.assertIsNone(engine_payload["profile"])
+                self.assertIs(engine_payload["simulated"], False)
+                telemetry = await TelemetryLog.objects.aget(
+                    payload__audit_id=engine_payload["audit_id"]
+                )
+                self.assertIsNone(telemetry.payload["profile"])
+
+        self.assertEqual(await SecurityFinding.objects.acount(), 0)
+
+    @patch("iam.routers.audit_cloud.evaluate_iam_event_safe", new_callable=AsyncMock)
+    async def test_unsafe_profile_never_reaches_engine(self, evaluate_mock):
+        client = AsyncClient()
+        unsafe_profiles = (
+            "prod;whoami",
+            "--output",
+            "AKIAIOSFODNN7EXAMPLE",
+            "prod\nAWS_SESSION_TOKEN=secret",
+        )
+
+        for profile in unsafe_profiles:
+            with self.subTest(profile=profile):
+                response = await client.post(
+                    "/api/iam/audit-cloud",
+                    {"provider": "AWS", "profile": profile, "simulated": False},
+                    content_type="application/json",
+                )
+                self.assertEqual(response.status_code, 422)
+
+        self.assertEqual(evaluate_mock.await_count, 0)
+        self.assertEqual(await TelemetryLog.objects.acount(), 0)
 
 
 class RemediationPreservationTests(TestCase):

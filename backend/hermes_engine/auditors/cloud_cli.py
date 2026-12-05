@@ -1,7 +1,8 @@
-"""Auditoría multi-nube offline sobre salidas JSON realistas de CLI."""
+"""Auditoría multi-nube simulada y auditoría AWS real mediante AWS CLI."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -18,6 +19,17 @@ _PROVIDERS: tuple[Provider, ...] = ("AWS", "AZURE", "GCP")
 AWS_IAM_COMMAND = "aws iam get-account-authorization-details"
 AWS_S3_COMMAND = "aws s3api get-bucket-acl --bucket corp-public-backups"
 AWS_EC2_COMMAND = "aws ec2 describe-security-groups"
+AWS_LIVE_IAM_COMMAND = "aws iam get-account-authorization-details --output json"
+AWS_LIST_BUCKETS_COMMAND = "aws s3api list-buckets --output json"
+AWS_LIVE_EC2_COMMAND = "aws ec2 describe-security-groups --output json"
+AWS_CLI_TIMEOUT_SECONDS = 8.0
+_AWS_PROFILE_PATTERN = re.compile(r"^[A-Za-z0-9.-]+$")
+_PUBLIC_BLOCK_FLAGS = (
+    "BlockPublicAcls",
+    "IgnorePublicAcls",
+    "BlockPublicPolicy",
+    "RestrictPublicBuckets",
+)
 AZURE_ROLE_COMMAND = "az role definition list -o json"
 AZURE_STORAGE_COMMAND = "az storage account list -o json"
 AZURE_CONTAINER_COMMAND = (
@@ -70,6 +82,10 @@ class _Finding:
     message: str
     remediation: str
     source: str
+    resource: str = ""
+    port_spec: str = ""
+    protocol: str = ""
+    open_sources: tuple[str, ...] = ()
 
 
 def _contract_result(
@@ -102,6 +118,25 @@ def _invalid_result(message: str) -> dict[str, Any]:
         remediation=(
             "Indicar provider=AWS, AZURE, GCP o ALL y JSON CLI/policy_json válido; "
             "no ejecutar acciones automáticas con una auditoría incompleta."
+        ),
+    )
+
+
+class _AWSOperationalError(RuntimeError):
+    """Fallo esperado de ejecutable, credenciales, red o JSON de AWS CLI."""
+
+
+def _operational_result(message: str) -> dict[str, Any]:
+    return _contract_result(
+        decision="REQUIRE_MFA",
+        risk_score=50.0,
+        attack_detected=False,
+        attack_type=None,
+        ai_diagnosis=message,
+        remediation=(
+            "Instalar AWS CLI v2 y configurar un perfil con credenciales válidas y "
+            "permisos de solo lectura. Revisar conectividad y repetir; no se ejecutó "
+            "ninguna remediación ni comando de escritura."
         ),
     )
 
@@ -407,6 +442,233 @@ def _port_assessment(specification: str, *, all_ports: bool = False) -> tuple[st
     return f"puerto(s) {spec}", 45.0
 
 
+def _validated_aws_profile(value: Any) -> str:
+    if value is None:
+        return ""
+    profile = str(value).strip()
+    if not profile:
+        return ""
+    if _AWS_PROFILE_PATTERN.fullmatch(profile) is None:
+        raise ValueError(
+            "El perfil AWS solo puede contener caracteres alfanuméricos, guiones y puntos."
+        )
+    return profile
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return bool(value)
+
+
+def _clean_aws_cli_error(value: Any) -> str:
+    cleaned = " ".join(str(value or "").splitlines()).strip()
+    return (cleaned or "error operativo sin detalle")[:500]
+
+
+def _aws_failure_kind(detail: str) -> str:
+    normalized = detail.lower()
+    credential_markers = (
+        "credential",
+        "expiredtoken",
+        "invalidclienttokenid",
+        "unrecognizedclient",
+        "signaturedoesnotmatch",
+        "accessdenied",
+        "unauthorized",
+        "authfailure",
+        "sso",
+        "profile",
+    )
+    return (
+        "credenciales/perfil/permisos AWS"
+        if any(marker in normalized for marker in credential_markers)
+        else "AWS CLI"
+    )
+
+
+async def _run_aws_json(arguments: tuple[str, ...], profile: str) -> Any:
+    """Ejecuta AWS CLI sin shell y con un límite duro de ocho segundos."""
+    argv = ["aws", *arguments, "--output", "json"]
+    if profile:
+        argv.extend(("--profile", profile))
+    display_command = " ".join(argv)
+    try:
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except FileNotFoundError as exc:
+        raise _AWSOperationalError(
+            "AWS CLI no está instalado o el ejecutable 'aws' no está disponible en PATH."
+        ) from exc
+    except OSError as exc:
+        raise _AWSOperationalError(
+            f"No se pudo iniciar {display_command}: {_clean_aws_cli_error(exc)}"
+        ) from exc
+
+    try:
+        stdout, stderr = await asyncio.wait_for(
+            process.communicate(),
+            timeout=AWS_CLI_TIMEOUT_SECONDS,
+        )
+    except TimeoutError as exc:
+        try:
+            process.kill()
+        except ProcessLookupError:
+            pass
+        await process.communicate()
+        raise _AWSOperationalError(
+            f"{display_command} superó el timeout de 8 segundos."
+        ) from exc
+
+    if process.returncode != 0:
+        detail = _clean_aws_cli_error(
+            stderr.decode("utf-8", errors="replace")
+            or f"exit_code={process.returncode}"
+        )
+        raise _AWSOperationalError(
+            f"Fallo de {_aws_failure_kind(detail)} en {display_command}: {detail}"
+        )
+    try:
+        return json.loads(stdout.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise _AWSOperationalError(
+            f"{display_command} devolvió una salida que no es JSON válido."
+        ) from exc
+
+
+async def _bucket_with_public_block(
+    bucket: Mapping[str, Any],
+    profile: str,
+    semaphore: asyncio.Semaphore,
+) -> dict[str, Any]:
+    enriched = dict(bucket)
+    if "PublicAccessBlockConfiguration" in bucket or "PublicAccessBlockStatus" in bucket:
+        return enriched
+    name = str(bucket.get("Name") or "").strip()
+    if not name:
+        raise _AWSOperationalError("aws s3api list-buckets devolvió un bucket sin Name.")
+    async with semaphore:
+        try:
+            configuration = await _run_aws_json(
+                ("s3api", "get-public-access-block", "--bucket", name),
+                profile,
+            )
+        except _AWSOperationalError as exc:
+            if "NoSuchPublicAccessBlockConfiguration" not in str(exc):
+                raise
+            enriched["PublicAccessBlockConfiguration"] = None
+            enriched["PublicAccessBlockStatus"] = "NOT_CONFIGURED"
+            return enriched
+    if not isinstance(configuration, Mapping):
+        raise _AWSOperationalError(
+            f"get-public-access-block para {name} no devolvió un objeto JSON."
+        )
+    # AWS CLI envuelve las cuatro banderas en PublicAccessBlockConfiguration.
+    nested_configuration = configuration.get(
+        "PublicAccessBlockConfiguration",
+        configuration,
+    )
+    if not isinstance(nested_configuration, Mapping):
+        raise _AWSOperationalError(
+            f"get-public-access-block para {name} devolvió una configuración inválida."
+        )
+    enriched["PublicAccessBlockConfiguration"] = dict(nested_configuration)
+    enriched["PublicAccessBlockStatus"] = "CONFIGURED"
+    return enriched
+
+
+async def _live_aws_outputs(profile: str) -> dict[str, Any]:
+    """Obtiene IAM, inventario S3 y Security Groups reales de solo lectura."""
+    commands = (
+        (AWS_IAM_COMMAND, ("iam", "get-account-authorization-details")),
+        (AWS_LIST_BUCKETS_COMMAND, ("s3api", "list-buckets")),
+        (AWS_EC2_COMMAND, ("ec2", "describe-security-groups")),
+    )
+    results = await asyncio.gather(
+        *(_run_aws_json(arguments, profile) for _, arguments in commands),
+        return_exceptions=True,
+    )
+    outputs: dict[str, Any] = {}
+    for (label, _), result in zip(commands, results, strict=True):
+        if isinstance(result, BaseException):
+            if isinstance(result, _AWSOperationalError):
+                raise result
+            raise _AWSOperationalError(
+                f"Fallo operativo en {label}: {_clean_aws_cli_error(result)}"
+            )
+        if not isinstance(result, Mapping):
+            raise _AWSOperationalError(f"{label} no devolvió un objeto JSON raíz.")
+        outputs[label] = dict(result)
+
+    list_buckets = dict(outputs[AWS_LIST_BUCKETS_COMMAND])
+    buckets = _items(list_buckets.get("Buckets", []))
+    if any(not isinstance(bucket, Mapping) for bucket in buckets):
+        raise _AWSOperationalError("list-buckets contiene entradas que no son objetos.")
+    semaphore = asyncio.Semaphore(8)
+    enriched_results = await asyncio.gather(
+        *(
+            _bucket_with_public_block(bucket, profile, semaphore)
+            for bucket in buckets
+        ),
+        return_exceptions=True,
+    )
+    enriched_buckets: list[dict[str, Any]] = []
+    for result in enriched_results:
+        if isinstance(result, BaseException):
+            if isinstance(result, _AWSOperationalError):
+                raise result
+            raise _AWSOperationalError(
+                f"Fallo consultando bloqueo público S3: {_clean_aws_cli_error(result)}"
+            )
+        enriched_buckets.append(result)
+    list_buckets["Buckets"] = enriched_buckets
+    outputs[AWS_LIST_BUCKETS_COMMAND] = list_buckets
+    return outputs
+
+
+def _aws_public_block_findings(document: Any) -> list[_Finding]:
+    data = _decoded(document)
+    if not isinstance(data, Mapping):
+        return []
+    findings: list[_Finding] = []
+    for bucket in _items(data.get("Buckets", [])):
+        if not isinstance(bucket, Mapping):
+            continue
+        name = str(bucket.get("Name") or "bucket-sin-nombre")
+        status = str(bucket.get("PublicAccessBlockStatus") or "")
+        if status == "ERROR":
+            detail = _clean_aws_cli_error(bucket.get("PublicAccessBlockError"))
+            raise _AWSOperationalError(f"No se pudo evaluar {name}: {detail}")
+        raw_configuration = bucket.get("PublicAccessBlockConfiguration")
+        configuration = (
+            raw_configuration if isinstance(raw_configuration, Mapping) else {}
+        )
+        missing_flags = [
+            flag for flag in _PUBLIC_BLOCK_FLAGS if configuration.get(flag) is not True
+        ]
+        if not missing_flags:
+            continue
+        detail = (
+            "no tiene configuración Block Public Access"
+            if not configuration
+            else "tiene protecciones desactivadas: " + ", ".join(missing_flags)
+        )
+        findings.append(
+            _Finding(
+                "AWS_S3_PUBLIC_BLOCK_MISSING",
+                85.0,
+                f"Bucket {name} {detail}.",
+                "Activar las cuatro restricciones S3 Block Public Access y revisar ACLs, políticas y exposición previa de objetos.",
+                AWS_LIST_BUCKETS_COMMAND,
+                resource=name,
+            )
+        )
+    return findings
+
+
 def _aws_s3_findings(document: Any, source: str) -> list[_Finding]:
     data = _decoded(document)
     if not isinstance(data, Mapping):
@@ -482,6 +744,10 @@ def _aws_security_group_findings(document: Any, source: str) -> list[_Finding]:
                     f"Security Group {group_label} permite {port_label}/{protocol} desde {', '.join(sources)}.",
                     "Restringir el ingress a CIDRs corporativos o Security Groups internos; usar VPN/SSM para administración y cerrar protocolos innecesarios.",
                     source,
+                    resource=str(group.get("GroupId") or ""),
+                    port_spec=port_spec,
+                    protocol=protocol,
+                    open_sources=tuple(sources),
                 )
             )
     return findings
@@ -705,6 +971,11 @@ def _audit_outputs(provider: str, outputs: Mapping[str, Any]) -> list[_Finding]:
                 _aws_s3_findings(outputs.get(AWS_S3_COMMAND, {}), AWS_S3_COMMAND)
             )
             findings.extend(
+                _aws_public_block_findings(
+                    outputs.get(AWS_LIST_BUCKETS_COMMAND, {})
+                )
+            )
+            findings.extend(
                 _aws_security_group_findings(
                     outputs.get(AWS_EC2_COMMAND, {}),
                     AWS_EC2_COMMAND,
@@ -780,6 +1051,82 @@ def _ranked_findings(findings: list[_Finding]) -> list[_Finding]:
     return sorted(unique.values(), key=lambda finding: finding.weight, reverse=True)
 
 
+def _safe_bucket_name(value: str) -> str:
+    return (
+        value
+        if re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", value)
+        else "corp-public-backups"
+    )
+
+
+def _aws_security_group_remediation_artifact(finding: _Finding) -> str:
+    """Conserva el servicio cuando es posible, pero solo desde un bastión /32."""
+    group_id = (
+        finding.resource
+        if re.fullmatch(r"sg-[A-Za-z0-9]+", finding.resource)
+        else "sg-0123456789abcdef0"
+    )
+    original_protocol = finding.protocol or "tcp"
+    corrected_protocol = (
+        original_protocol.lower()
+        if original_protocol.lower() in {"tcp", "udp"}
+        else "tcp"
+    )
+    port_match = re.fullmatch(r"(\d+)(?:-(\d+))?", finding.port_spec)
+    if port_match:
+        from_port = int(port_match.group(1))
+        to_port = int(port_match.group(2) or from_port)
+    else:
+        from_port = to_port = 22
+    if not (1 <= from_port <= 65535 and 1 <= to_port <= 65535):
+        from_port = to_port = 22
+
+    corrected_rule: dict[str, Any] = {
+        "IpProtocol": corrected_protocol,
+        "FromPort": from_port,
+        "ToPort": to_port,
+        "IpRanges": [
+            {
+                "CidrIp": "10.0.0.10/32",
+                "Description": "Approved bastion only - Hermes least privilege",
+            }
+        ],
+    }
+    original_rule: dict[str, Any] = {"IpProtocol": original_protocol}
+    if original_protocol != "-1":
+        original_rule["FromPort"] = from_port
+        original_rule["ToPort"] = to_port
+    sources = finding.open_sources or ("0.0.0.0/0",)
+    ipv4_sources = [source for source in sources if ":" not in source]
+    ipv6_sources = [source for source in sources if ":" in source]
+    if ipv4_sources:
+        original_rule["IpRanges"] = [{"CidrIp": source} for source in ipv4_sources]
+    if ipv6_sources:
+        original_rule["Ipv6Ranges"] = [
+            {"CidrIpv6": source} for source in ipv6_sources
+        ]
+
+    return f"""### Regla Security Group corregida: hermes-hardened-ingress.json
+```json
+{json.dumps(corrected_rule, indent=2, ensure_ascii=False)}
+```
+
+### Regla pública que debe revocarse: hermes-revoke-open-ingress.json
+```json
+{json.dumps(original_rule, indent=2, ensure_ascii=False)}
+```
+
+### Reemplazar el ingress público
+```bash
+aws ec2 revoke-security-group-ingress \\
+  --group-id {group_id} \\
+  --ip-permissions file://hermes-revoke-open-ingress.json
+aws ec2 authorize-security-group-ingress \\
+  --group-id {group_id} \\
+  --ip-permissions file://hermes-hardened-ingress.json
+```"""
+
+
 def _cloud_remediation_artifact(finding: _Finding) -> str:
     """Artefactos válidos de mínimo privilegio para cada familia de hallazgos."""
     if finding.attack_type == "CLOUD_IAM_WILDCARD_POLICY":
@@ -793,14 +1140,18 @@ def _cloud_remediation_artifact(finding: _Finding) -> str:
       "Effect": "Allow",
       "Action": [
         "iam:GetAccountAuthorizationDetails",
-        "ec2:DescribeSecurityGroups"
+        "ec2:DescribeSecurityGroups",
+        "s3:ListAllMyBuckets"
       ],
       "Resource": "*"
     },
     {
       "Sid": "ReadOnlyNamedBucketAcl",
       "Effect": "Allow",
-      "Action": "s3:GetBucketAcl",
+      "Action": [
+        "s3:GetBucketAcl",
+        "s3:GetBucketPublicAccessBlock"
+      ],
       "Resource": "arn:aws:s3:::corp-public-backups"
     }
   ]
@@ -812,6 +1163,20 @@ def _cloud_remediation_artifact(finding: _Finding) -> str:
 aws iam create-policy \\
   --policy-name HermesReadOnlyAudit \\
   --policy-document file://hermes-read-only-audit.json
+```"""
+    if finding.attack_type == "AWS_S3_PUBLIC_BLOCK_MISSING":
+        bucket = _safe_bucket_name(finding.resource)
+        configuration = {flag: True for flag in _PUBLIC_BLOCK_FLAGS}
+        return f"""### Bloqueo público S3 corregido: s3-public-access-block.json
+```json
+{json.dumps(configuration, indent=2)}
+```
+
+### Aplicar el bloqueo a {bucket}
+```bash
+aws s3api put-public-access-block \\
+  --bucket {bucket} \\
+  --public-access-block-configuration file://s3-public-access-block.json
 ```"""
     if finding.attack_type == "AWS_PUBLIC_S3_BUCKET":
         return """### S3 privado con bloqueo público completo
@@ -825,30 +1190,7 @@ aws s3api put-public-access-block \\
   BlockPublicAcls=true,IgnorePublicAcls=true,BlockPublicPolicy=true,RestrictPublicBuckets=true
 ```"""
     if finding.attack_type == "AWS_OPEN_SECURITY_GROUP":
-        return """### Regla Security Group corregida: SSH solo desde el bastión
-```json
-{
-  "IpProtocol": "tcp",
-  "FromPort": 22,
-  "ToPort": 22,
-  "IpRanges": [
-    {
-      "CidrIp": "10.0.0.10/32",
-      "Description": "SSH from approved bastion only"
-    }
-  ]
-}
-```
-
-### Reemplazar el ingress público
-```bash
-aws ec2 revoke-security-group-ingress \\
-  --group-id sg-0123456789abcdef0 \\
-  --ip-protocol tcp --from-port 22 --to-port 22 --cidr 0.0.0.0/0
-aws ec2 authorize-security-group-ingress \\
-  --group-id sg-0123456789abcdef0 \\
-  --ip-protocol tcp --from-port 22 --to-port 22 --cidr 10.0.0.10/32
-```"""
+        return _aws_security_group_remediation_artifact(finding)
     if finding.attack_type == "AZURE_WILDCARD_ROLE":
         return """### Rol Azure RBAC de solo lectura: hermes-read-only-role.json
 ```json
@@ -990,28 +1332,53 @@ async def audit_cloud(
     payload: Mapping[str, Any] | str | None = None,
     **options: Any,
 ) -> dict[str, Any]:
-    """Emula CLIs y devuelve exactamente el contrato IAM de siete campos."""
+    """Audita fixtures o AWS CLI real y devuelve exactamente siete campos."""
     if isinstance(payload, str):
         params: dict[str, Any] = {"provider": payload}
     else:
         params = dict(payload or {})
     params.update(options)
     provider = str(params.get("provider") or "ALL").strip().upper()
+    simulated = _as_bool(params.get("simulated", True))
+    execution_label = "JSON CLI emulado"
 
     try:
         if provider not in {"AWS", "AZURE", "GCP", "ALL"}:
             raise ValueError("provider debe ser AWS, AZURE, GCP o ALL.")
+        if not simulated and provider not in {"AWS", "ALL"}:
+            raise ValueError("simulated=False solo está soportado para provider AWS o ALL.")
         raw_outputs = params.get("cli_outputs", params.get("snapshot"))
         if raw_outputs is not None and not isinstance(raw_outputs, Mapping):
             raise ValueError("cli_outputs/snapshot debe ser un objeto command -> JSON.")
-        outputs = (
-            _custom_outputs(provider, raw_outputs)
-            if isinstance(raw_outputs, Mapping)
-            else emulate_cloud_cli(provider)
-        )
+
+        if not simulated:
+            if raw_outputs is not None:
+                raise ValueError("cli_outputs/snapshot solo puede usarse con simulated=True.")
+            profile = _validated_aws_profile(
+                params.get("profile") or params.get("aws_profile")
+            )
+            aws_outputs = await _live_aws_outputs(profile)
+            if provider == "AWS":
+                outputs = aws_outputs
+                execution_label = "AWS CLI real"
+            else:
+                outputs = emulate_cloud_cli("ALL")
+                for command in CLI_COMMANDS["AWS"]:
+                    outputs.pop(command, None)
+                outputs.update(aws_outputs)
+                execution_label = "AWS CLI real + Azure/GCP emulados"
+        else:
+            outputs = (
+                _custom_outputs(provider, raw_outputs)
+                if isinstance(raw_outputs, Mapping)
+                else emulate_cloud_cli(provider)
+            )
+
         findings = _audit_outputs(provider, outputs)
         findings.extend(_policy_json_findings(provider, params.get("policy_json")))
         ranked = _ranked_findings(findings)
+    except _AWSOperationalError as exc:
+        return _operational_result(f"CLOUD_AUDIT: error operativo AWS: {exc}")
     except (ValueError, TypeError, json.JSONDecodeError) as exc:
         return _invalid_result(f"CLOUD_AUDIT no pudo interpretar la entrada: {exc}")
     except Exception as exc:
@@ -1027,8 +1394,8 @@ async def audit_cloud(
             attack_detected=False,
             attack_type=None,
             ai_diagnosis=(
-                f"CLOUD_AUDIT {provider}: {len(outputs)} salidas JSON CLI emuladas "
-                "sin políticas *:*, almacenamiento público ni ingress abierto a Internet."
+                f"CLOUD_AUDIT {provider} ({execution_label}): {len(outputs)} salidas "
+                "JSON sin políticas *:*, almacenamiento público ni ingress abierto a Internet."
             ),
             remediation=None,
         )
@@ -1048,7 +1415,7 @@ async def audit_cloud(
         attack_detected=True,
         attack_type=ranked[0].attack_type,
         ai_diagnosis=(
-            f"CLOUD_AUDIT {provider} sobre JSON CLI emulado: {len(ranked)} hallazgos. "
+            f"CLOUD_AUDIT {provider} sobre {execution_label}: {len(ranked)} hallazgos. "
             + " ".join(diagnosis_items)
         ),
         remediation=_build_cloud_remediation(ranked),

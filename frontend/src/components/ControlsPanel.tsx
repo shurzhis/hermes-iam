@@ -32,8 +32,10 @@ const DEFAULT_SSH_PORT = 22
  *    El JWT actual viaja como Authorization: Bearer.
  *  - Auditoría Cloud IAM                    → POST /audit-cloud
  *    Selector ALL/AWS/AZURE/GCP + perfil/cuenta opcional + checkbox de
- *    modo simulado (marcado por defecto). El JWT actual viaja como
- *    Authorization: Bearer.
+ *    modo simulado (marcado por defecto). Al desmarcarlo: aviso ámbar de
+ *    que se usará el aws-cli local configurado en el servidor (junto con
+ *    el perfil/cuenta) y el botón cambia a "Auditar AWS Real". El JWT
+ *    actual viaja como Authorization: Bearer.
  *
  * Todos los controles de la skill react-purple-telemetry están activos.
  */
@@ -226,6 +228,14 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
     }
   }
 
+  // Aviso del modo real: el aws-cli local del servidor correrá con el
+  // perfil/cuenta indicado (o con su configuración por defecto si está vacío).
+  const cloudProfileTrimmed = cloudProfile.trim()
+  const realProfileHint =
+    cloudProfileTrimmed.length > 0
+      ? `junto con el perfil/cuenta «${cloudProfileTrimmed}» indicado arriba.`
+      : 'junto con el campo «Perfil / cuenta» opcional de arriba; si queda vacío, el aws-cli usará su configuración por defecto.'
+
   return (
     <aside className="panel panel--controls" aria-label="Controles de simulación">
       <header className="panel__header">
@@ -412,7 +422,9 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
         </section>
 
         {/* Auditoría Cloud IAM: POST /audit-cloud con el JWT actual.
-            Selector ALL/AWS/AZURE/GCP + perfil/cuenta opcional + modo simulado. */}
+            Selector ALL/AWS/AZURE/GCP + perfil/cuenta opcional + modo
+            simulado. Sin simulación: aws-cli local del servidor (con el
+            perfil) y botón "Auditar AWS Real". */}
         <section className="control" aria-labelledby="control-audit-cloud-title">
           <h2 id="control-audit-cloud-title">Auditoría Cloud IAM</h2>
           <code className="control__endpoint">POST /audit-cloud</code>
@@ -453,14 +465,30 @@ export default function ControlsPanel({ token, onLoginSuccess, onLogout }: Contr
               />
               <span>Modo simulado · sin acceso real al proveedor</span>
             </label>
+            {/* simulated=False: aws-cli local del servidor + perfil/cuenta. */}
+            {!cloudSimulated && (
+              <div className="real-mode" role="status">
+                <p className="real-mode__title">
+                  <span className="real-mode__icon" aria-hidden="true">⚠</span>
+                  Modo real · aws-cli local del servidor
+                </p>
+                <p className="real-mode__text">
+                  Se usará el <strong>aws-cli configurado en el servidor</strong> —
+                  p. ej. <code>aws iam get-account-authorization-details</code> —{' '}
+                  {realProfileHint}
+                </p>
+              </div>
+            )}
             <button
               type="submit"
-              className="btn btn--primary btn--full"
+              className={`btn btn--full${cloudSimulated ? ' btn--primary' : ' btn--real'}`}
               disabled={cloudLoading || token === null}
             >
               {cloudLoading
                 ? 'Auditando nube…'
-                : `Auditar ${cloudProvider}${cloudSimulated ? ' (simulado)' : ' (acceso real)'}`}
+                : cloudSimulated
+                  ? `Auditar ${cloudProvider} (simulado)`
+                  : 'Auditar AWS Real'}
             </button>
           </form>
           {token === null && (
