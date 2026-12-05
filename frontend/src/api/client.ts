@@ -43,6 +43,12 @@ export class HermesApiError extends Error {
   }
 }
 
+/** Mensaje legible para cualquier fallo de `hermesApi`. */
+export function toApiErrorMessage(error: unknown): string {
+  if (error instanceof HermesApiError) return error.message
+  return 'Error inesperado al contactar con Hermes-IAM'
+}
+
 type Method = 'GET' | 'POST'
 
 async function request<T>(

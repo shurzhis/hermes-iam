@@ -46,6 +46,17 @@ DEBUG = env_bool("DEBUG", default=True)
 
 ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
 
+# Orígenes CORS permitidos (frontend Vite de desarrollo). El middleware
+# ``core.middleware.HermesCorsMiddleware`` los aplica.
+CORS_ALLOWED_ORIGINS = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ALLOWED_ORIGINS",
+        "http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if origin.strip()
+]
+
 
 # ---------------------------------------------------------------------------
 # Aplicaciones
@@ -67,6 +78,8 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     'django.middleware.security.SecurityMiddleware',
+    # CORS para el frontend Vite (http://localhost:5173) — antes del resto.
+    'core.middleware.HermesCorsMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',

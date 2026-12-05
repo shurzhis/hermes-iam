@@ -1,0 +1,36 @@
+"""
+API pública de Hermes-IAM (django-ninja, endpoints asíncronos).
+
+Montada en la raíz de ``core.urls``. Endpoints iniciales:
+
+- POST /login               — auth con evaluación de riesgo IA (JWT HS256).
+- GET  /honeypot/admin-keys — señuelo; siempre 403 y persiste hallazgos.
+- GET  /telemetry           — telemetría para el dashboard (requiere Bearer).
+
+La evaluación de riesgo se delega a ``hermes_engine.graph.evaluate_iam_event``
+(contrato de 7 claves, CONTRACTS.md) a través de ``iam.engine_client``, que
+importa el motor de forma perezosa y degrada a un fallback heurístico si no
+está disponible: el arranque del servidor nunca se bloquea.
+"""
+
+from ninja import NinjaAPI
+
+from iam.routers import auth as auth_router
+from iam.routers import honeypot as honeypot_router
+from iam.routers import telemetry as telemetry_router
+
+api = NinjaAPI(
+    title="Hermes IAM API",
+    version="0.1.0",
+    description=(
+        "Identidades, señuelos y telemetría Purple Team con decisiones de "
+        "riesgo generadas por el motor Hermes (evaluate_iam_event)."
+    ),
+)
+
+# Routers montados en la raíz: /login, /honeypot/admin-keys, /telemetry.
+api.add_router("", auth_router.router)
+api.add_router("", honeypot_router.router)
+api.add_router("", telemetry_router.router)
+
+__all__ = ["api"]
