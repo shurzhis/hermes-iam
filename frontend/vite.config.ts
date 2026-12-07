@@ -15,6 +15,7 @@ export default defineConfig({
           if (req.headers.accept?.includes('text/html')) return '/index.html'
         },
       },
+      '/mfa': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/honeypot': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/remediate': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/report': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },

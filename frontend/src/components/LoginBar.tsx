@@ -1,6 +1,6 @@
 import { useState } from 'react'
 import type { FormEvent } from 'react'
-import { hermesApi, toApiErrorMessage } from '../api/client'
+import { HermesApiError, hermesApi, toApiErrorMessage } from '../api/client'
 import type { SystemTone } from '../chat/types'
 
 /**
@@ -158,6 +158,8 @@ export default function LoginBar({ token, onLoginSuccess, onLogout, onNote }: Lo
   const [busy, setBusy] = useState(false)
   const [status, setStatus] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const [mfaPending, setMfaPending] = useState(false)
+  const [mfaCode, setMfaCode] = useState('')
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault()
@@ -221,7 +223,8 @@ export default function LoginBar({ token, onLoginSuccess, onLogout, onNote }: Lo
           'ok',
         )
       } else if (data.mfa_required === true) {
-        setError('202 · MFA requerido: completa el segundo factor para obtener el JWT.')
+        setError(null)
+        setMfaPending(true)
         onNote(
           'login evaluado: REQUIRE_MFA · el motor exige un segundo factor antes de emitir el JWT',
           'warn',
@@ -230,9 +233,18 @@ export default function LoginBar({ token, onLoginSuccess, onLogout, onNote }: Lo
         setError(data.detail ?? 'login sin token: respuesta inesperada del backend.')
       }
     } catch (cause) {
-      const message = toApiErrorMessage(cause)
-      setError(message)
-      onNote(`login rechazado · ${message}`, 'err')
+      if (cause instanceof HermesApiError && cause.status === 202) {
+        setError(null)
+        setMfaPending(true)
+        onNote(
+          'login evaluado: REQUIRE_MFA · el motor exige un segundo factor antes de emitir el JWT',
+          'warn',
+        )
+      } else {
+        const message = toApiErrorMessage(cause)
+        setError(message)
+        onNote(`login rechazado · ${message}`, 'err')
+      }
     } finally {
       // Higiene: la contraseña deja de existir en memoria tras el intento.
       setPassword('')
@@ -241,40 +253,101 @@ export default function LoginBar({ token, onLoginSuccess, onLogout, onNote }: Lo
     }
   }
 
+  /**
+   * POST /mfa/verify {username, code} tras un login 202 (REQUIRE_MFA).
+   * Si el TOTP de 6 dígitos es válido, devuelve el JWT en `access_token`:
+   * sube a `useState` vía `onLoginSuccess` y jamás toca storage.
+   */
+  async function handleMfaSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault()
+    setError(null)
+    setBusy(true)
+    try {
+      const data = await hermesApi.verifyMfa(
+        { username, code: mfaCode.trim() },
+        { simulatedIp },
+      )
+      if (typeof data.access_token === 'string' && data.access_token.length > 0) {
+        setMfaPending(false)
+        setMfaCode('')
+        onLoginSuccess(data.access_token)
+        onNote('MFA verificado · JWT emitido y retenido SOLO en memoria · radar activado', 'ok')
+      } else {
+        setError(data.detail ?? 'MFA sin token: respuesta inesperada del backend.')
+      }
+    } catch (cause) {
+      const message = toApiErrorMessage(cause)
+      setError(message)
+      onNote(`MFA rechazado · ${message}`, 'err')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="loginbar">
       {token === null ? (
-        <form className="loginbar__form" onSubmit={handleSubmit}>
-          <input
-            className="loginbar__input"
-            value={username}
-            onChange={(event) => setUsername(event.target.value)}
-            placeholder="usuario"
-            autoComplete="username"
-            spellCheck={false}
-            required
-          />
-          <input
-            className="loginbar__input"
-            type="password"
-            value={password}
-            onChange={(event) => setPassword(event.target.value)}
-            placeholder="contraseña"
-            autoComplete="current-password"
-            required
-          />
-          <input
-            className="loginbar__input loginbar__input--ip"
-            value={simulatedIp}
-            onChange={(event) => setSimulatedIp(event.target.value)}
-            placeholder="ip simulada · X-Forwarded-For"
-            autoComplete="off"
-            spellCheck={false}
-          />
-          <button type="submit" className="btn btn--primary" disabled={busy}>
-            {busy ? (status ?? 'evaluando…') : 'login →'}
-          </button>
-        </form>
+        mfaPending ? (
+          <form className="loginbar__form" onSubmit={handleMfaSubmit}>
+            <input
+              className="loginbar__input"
+              type="text"
+              inputMode="numeric"
+              maxLength={6}
+              value={mfaCode}
+              onChange={(event) => setMfaCode(event.target.value)}
+              placeholder="código MFA (6 dígitos)"
+              autoFocus
+              required
+            />
+            <button type="submit" className="btn btn--primary" disabled={busy}>
+              {busy ? 'verificando…' : 'verificar MFA →'}
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => {
+                setMfaPending(false)
+                setMfaCode('')
+                setError(null)
+              }}
+            >
+              cancelar
+            </button>
+          </form>
+        ) : (
+          <form className="loginbar__form" onSubmit={handleSubmit}>
+            <input
+              className="loginbar__input"
+              value={username}
+              onChange={(event) => setUsername(event.target.value)}
+              placeholder="usuario"
+              autoComplete="username"
+              spellCheck={false}
+              required
+            />
+            <input
+              className="loginbar__input"
+              type="password"
+              value={password}
+              onChange={(event) => setPassword(event.target.value)}
+              placeholder="contraseña"
+              autoComplete="current-password"
+              required
+            />
+            <input
+              className="loginbar__input loginbar__input--ip"
+              value={simulatedIp}
+              onChange={(event) => setSimulatedIp(event.target.value)}
+              placeholder="ip simulada · X-Forwarded-For"
+              autoComplete="off"
+              spellCheck={false}
+            />
+            <button type="submit" className="btn btn--primary" disabled={busy}>
+              {busy ? (status ?? 'evaluando…') : 'login →'}
+            </button>
+          </form>
+        )
       ) : (
         <div className="loginbar__session">
           <span className="loginbar__dot" aria-hidden="true" />
