@@ -580,6 +580,11 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
 
     password_ok = bool(user and await user.acheck_password(credentials.password))
 
+    # Geolocalización del origen: se resuelve una sola vez por intento y se
+    # reutiliza en la telemetría de anomalías, en el payload del motor
+    # (Telegram/Gmail + SecurityFinding) y en el mensaje MFA.
+    geo = geolocate_ip(source_ip)
+
     if not password_ok:
         # Registra el intento fallido (sin contraseña) para el conteo por IP/usuario.
         await TelemetryLog.objects.acreate(
@@ -589,6 +594,7 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
                 "success": False,
                 "source_ip": source_ip,
                 "channel": "login",
+                "geolocation": geo,
                 "timestamp": timezone.now().isoformat(),
             },
             source_ip=source_ip,
@@ -602,7 +608,6 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
         window_seconds = int(LOGIN_FAILURE_WINDOW.total_seconds())
 
         if failures >= LOGIN_BAN_THRESHOLD and source_ip:
-            geo = geolocate_ip(source_ip)
             await BannedIP.objects.aupdate_or_create(
                 ip_address=source_ip,
                 defaults={
@@ -645,10 +650,6 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
 
     if password_ok:
         await _seed_behavior_baseline(user, source_ip, user_agent)
-
-    # Geolocalización del origen: viaja en el payload para que el motor la
-    # incluya en el JSON de alerta (Telegram/Gmail) y en el SecurityFinding.
-    geo = geolocate_ip(source_ip)
 
     payload = {
         "username": credentials.username,

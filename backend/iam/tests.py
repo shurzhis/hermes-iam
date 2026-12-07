@@ -44,6 +44,7 @@ Cubierto:
 """
 
 import copy
+import hashlib
 import os
 from io import StringIO
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -102,6 +103,34 @@ async def _create_user(username: str, password: str, **extra) -> User:
     return user
 
 
+async def _post_login_pow(
+    client: AsyncClient, payload: dict, headers: dict | None = None
+):
+    """Resuelve el reto PoW de ``/auth/challenge`` y hace ``POST /login``."""
+    headers = headers or {"User-Agent": _BROWSER_UA}
+    challenge_response = await client.get("/auth/challenge", headers=headers)
+    challenge = challenge_response.json()
+    challenge_token = challenge["challenge_token"]
+    difficulty = int(challenge["difficulty"])
+
+    nonce = 0
+    while not hashlib.sha256(
+        f"{challenge_token}:{nonce}".encode()
+    ).hexdigest().startswith("0" * difficulty):
+        nonce += 1
+
+    return await client.post(
+        "/login",
+        {
+            **payload,
+            "challenge_token": challenge_token,
+            "challenge_solution": str(nonce),
+        },
+        content_type="application/json",
+        headers=headers,
+    )
+
+
 class EngineClientUnitTests(TestCase):
     """Tests puros (sin BD) del cliente del motor."""
 
@@ -158,11 +187,8 @@ class LoginEndpointTests(ForceFallbackMixin, TestCase):
     async def test_valid_login_returns_jwt_and_seeds_baseline(self):
         await _create_user("alice", "S3cretPass!")
         client = AsyncClient()
-        response = await client.post(
-            "/login",
-            {"username": "alice", "password": "S3cretPass!"},
-            content_type="application/json",
-            headers={"User-Agent": _BROWSER_UA},
+        response = await _post_login_pow(
+            client, {"username": "alice", "password": "S3cretPass!"}
         )
         self.assertEqual(response.status_code, 200)
         body = response.json()
@@ -190,10 +216,8 @@ class LoginEndpointTests(ForceFallbackMixin, TestCase):
 
     async def test_unknown_identity_is_blocked(self):
         client = AsyncClient()
-        response = await client.post(
-            "/login",
-            {"username": "ghost", "password": "whatever"},
-            content_type="application/json",
+        response = await _post_login_pow(
+            client, {"username": "ghost", "password": "whatever"}
         )
         self.assertEqual(response.status_code, 403)
         body = response.json()
@@ -207,11 +231,8 @@ class LoginEndpointTests(ForceFallbackMixin, TestCase):
     async def test_wrong_password_known_user(self):
         await _create_user("bob", "RightPass!")
         client = AsyncClient()
-        response = await client.post(
-            "/login",
-            {"username": "bob", "password": "WrongPass!"},
-            content_type="application/json",
-            headers={"User-Agent": _BROWSER_UA},
+        response = await _post_login_pow(
+            client, {"username": "bob", "password": "WrongPass!"}
         )
         self.assertEqual(response.status_code, 401)
         body = response.json()
@@ -288,11 +309,8 @@ class TelemetryEndpointTests(ForceFallbackMixin, TestCase):
     async def test_lists_events_for_authenticated_user(self):
         await _create_user("dave", "DavePass!")
         client = AsyncClient()
-        login = await client.post(
-            "/login",
-            {"username": "dave", "password": "DavePass!"},
-            content_type="application/json",
-            headers={"User-Agent": _BROWSER_UA},
+        login = await _post_login_pow(
+            client, {"username": "dave", "password": "DavePass!"}
         )
         self.assertEqual(login.status_code, 200)
         token = login.json()["access_token"]
@@ -1160,7 +1178,12 @@ class ThreatIntelSyncTests(TestCase):
         self.assertEqual(second.json()["created"], 0)
         self.assertEqual(second.json()["updated"], 2)
         self.assertEqual(second.json()["skipped"], 1)
-        self.assertEqual(await OwaspKnowledgeChunk.objects.acount(), 2)
+        self.assertEqual(
+            await OwaspKnowledgeChunk.objects.exclude(
+                standard__istartswith="OWASP"
+            ).acount(),
+            2,
+        )
 
     @patch("iam.threat_intel.fetch_kev_catalog", new_callable=AsyncMock)
     async def test_network_failure_degrades_to_502(self, fetch_mock):
