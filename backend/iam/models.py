@@ -14,9 +14,9 @@ persistir telemetría y hallazgos sin ambigüedad:
 - ``SecurityFinding``     : hallazgo de seguridad creado cuando el motor detecta
                              un ataque o una anomalía relevante.
 - ``OwaspKnowledgeChunk`` : fragmento de conocimiento de seguridad (OWASP
-                              Top 10:2025, Top 10 LLM 2026 y CISA KEV) con
-                              embedding determinista (pgvector, 384 dims)
-                              para búsqueda semántica.
+                              Top 10:2025, Top 10 LLM 2026, CISA KEV y NIST
+                              NVD Critical) con embedding determinista
+                              (pgvector, 384 dims) para búsqueda semántica.
 
 Todas las operaciones del ORM desde código ``async`` deben usar los métodos
 asíncronos: ``aget``, ``acreate``, ``aupdate``, ``afilter``, ``asave``.
@@ -33,6 +33,10 @@ from iam.owasp import (
     STANDARD_LLM_2026,
     STANDARD_WEB_2025,
 )
+
+#: Estándar de los CVEs críticos sincronizados desde NIST NVD API v2.0
+#: (``python manage.py sync_threat_intel`` / POST /threat-intel/sync).
+STANDARD_NVD_CRITICAL = "NIST NVD Critical"
 
 
 class User(AbstractUser):
@@ -218,8 +222,9 @@ class OwaspKnowledgeChunk(models.Model):
     (RAG).
 
     Un registro por control del OWASP Top 10:2025 o del OWASP Top 10 for
-    LLM Applications 2026, o por vulnerabilidad explotada del catálogo CISA
-    KEV (``python manage.py sync_threat_intel`` / POST /threat-intel/sync).
+    LLM Applications 2026, por vulnerabilidad explotada del catálogo CISA
+    KEV o por CVE crítico reciente de NIST NVD
+    (``python manage.py sync_threat_intel`` / POST /threat-intel/sync).
     El embedding se genera de forma **determinista**
     (``iam.owasp.build_text_embedding``, 384 dimensiones) para que el mismo
     contenido produzca siempre el mismo vector sin depender de LLMs ni
@@ -233,6 +238,7 @@ class OwaspKnowledgeChunk(models.Model):
         WEB_2025 = STANDARD_WEB_2025, STANDARD_WEB_2025
         LLM_2026 = STANDARD_LLM_2026, STANDARD_LLM_2026
         CISA_KEV = STANDARD_CISA_KEV, STANDARD_CISA_KEV
+        NVD_CRITICAL = STANDARD_NVD_CRITICAL, STANDARD_NVD_CRITICAL
 
     #: Código del control (clave natural, p. ej. ``A01:2025`` o ``LLM01:2026``).
     code = models.CharField(max_length=20, unique=True)

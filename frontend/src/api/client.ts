@@ -41,6 +41,7 @@ import type {
   HermesEvaluation,
   LoginPayload,
   LoginResponse,
+  MFAVerifyPayload,
   TelemetryResponse,
   VoiceTranscribeResponse,
 } from './types'
@@ -53,6 +54,7 @@ export const CHAT_UNAVAILABLE_STATUSES: ReadonlySet<number> = new Set([404, 405,
 
 const ENDPOINTS = {
   login: '/login',
+  mfaVerify: '/mfa/verify',
   honeypot: '/honeypot/admin-keys',
   telemetry: '/api/iam/telemetry',
   auditCode: '/api/iam/audit-code',
@@ -139,10 +141,21 @@ export interface PhishingEmail {
   status?: string
   risk?: string
   risk_level?: string
+  /** Puntaje 0-100 del motor de phishing. */
+  risk_score?: number
+  /** Dictamen binario del backend: true = PHISHING / SOSPECHOSO. */
+  has_risk?: boolean
+  /** Motivos legibles del dictamen (URLs, adjuntos, ingeniería social…). */
+  reasons?: string[]
+  /** Hallazgos individuales con su propio `risk_score` y `reasons`. */
+  findings?: unknown[]
   urls?: unknown[]
   hashes?: unknown[]
   attachments?: unknown[]
   indicators?: unknown[]
+  /** Alerta de Gmail despachada para este correo. */
+  notified?: boolean
+  notification?: Record<string, unknown>
   [key: string]: unknown
 }
 
@@ -242,6 +255,16 @@ export const hermesApi = {
    */
   login(payload: LoginPayload, options: RequestOptions = {}): Promise<LoginResponse> {
     return request('POST', ENDPOINTS.login, payload, options)
+  },
+
+  /**
+   * POST /mfa/verify — verifica el segundo factor tras el 202
+   * (REQUIRE_MFA) de /login. Devuelve el JWT en `access_token` cuando el
+   * TOTP es válido; 401 si el código es incorrecto o expiró. La IP
+   * simulada viaja igualmente como X-Forwarded-For.
+   */
+  verifyMfa(payload: MFAVerifyPayload, options: RequestOptions = {}): Promise<LoginResponse> {
+    return request('POST', ENDPOINTS.mfaVerify, payload, options)
   },
 
   /**

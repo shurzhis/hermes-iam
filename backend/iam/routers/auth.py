@@ -20,9 +20,15 @@ Flujo (100% asíncrono, ORM async):
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
+import hmac
 import json
 import logging
+import secrets
+import time
 
+from django.conf import settings
 from django.core.cache import cache
 from django.http import HttpRequest, JsonResponse
 from django.utils import timezone
@@ -41,7 +47,7 @@ from iam.engine_client import (
 )
 from iam.models import BannedIP, SecurityFinding, TelemetryLog, User
 from iam.notifier import geolocate_ip, notify_developer
-from iam.schemas import LoginIn, LoginOut
+from iam.schemas import ChallengeOut, LoginIn, LoginOut, MFAVerifyIn
 from iam.security import TOKEN_TTL_SECONDS, TOKEN_TYPE, create_access_token
 from iam.utils import client_ip, get_client_ip, is_ip_banned
 from iam.waf import inspect_attack_payload
@@ -61,6 +67,21 @@ LOGIN_BAN_THRESHOLD = 6
 LOGIN_BRUTE_FORCE_WINDOW = 60
 #: Fallos por IP (incluido el actual) que activan el bloqueo.
 LOGIN_BRUTE_FORCE_THRESHOLD = 5
+
+#: Vida útil del código MFA de un solo uso (segundos).
+MFA_OTP_TTL_SECONDS = 300
+#: Intentos fallidos permitidos por código MFA antes de invalidarlo.
+MFA_MAX_ATTEMPTS = 5
+_MFA_OTP_CACHE_KEY = "mfa_otp:{username}"
+_MFA_ATTEMPTS_CACHE_KEY = "mfa_attempts:{username}"
+
+
+def _mfa_otp_key(username: str) -> str:
+    return _MFA_OTP_CACHE_KEY.format(username=username.lower())
+
+
+def _mfa_attempts_key(username: str) -> str:
+    return _MFA_ATTEMPTS_CACHE_KEY.format(username=username.lower())
 
 _LOGIN_FAILURES_CACHE_KEY = "iam:login:failures:{ip}"
 _LOGIN_BANNED_CACHE_KEY = "iam:login:banned:{ip}"
@@ -246,6 +267,157 @@ async def _waf_block_if_attack(
     )
 
 
+#: Dificultad PoW en condiciones normales (bits hexadecimales a cero).
+_POW_DIFFICULTY_NORMAL = 4
+#: Dificultad PoW cuando se detecta abuso (modo Under Attack).
+_POW_DIFFICULTY_UNDER_ATTACK = 6
+#: Contador global de retos emitidos en una ventana de 60 s.
+_POW_GLOBAL_RATE_CACHE_KEY = "pow_global_rate_60s"
+#: Umbral de retos/minuto a partir del cual se sube la dificultad.
+_POW_GLOBAL_RATE_THRESHOLD = 20
+#: Ventana para contar fallos de login recientes por IP.
+_POW_RECENT_FAILURES_WINDOW = timedelta(minutes=5)
+#: Fallos recientes por IP que activan la dificultad máxima.
+_POW_RECENT_FAILURES_THRESHOLD = 2
+#: Firmas de User-Agent típicas de clientes headless/CLI.
+_POW_SUSPICIOUS_USER_AGENTS = (
+    "curl",
+    "python",
+    "httpx",
+    "aiohttp",
+    "headless",
+    "playwright",
+    "selenium",
+)
+#: Vida útil del reto firmado (segundos).
+_POW_CHALLENGE_TTL_SECONDS = 60
+#: TTL de la marca anti-replay (algo mayor que el TTL del reto).
+_POW_USED_TIMEOUT_SECONDS = 65
+#: TTL de la ventana de deduplicación de alertas Under Attack.
+_POW_ALERT_TIMEOUT_SECONDS = 300
+
+
+async def _compute_pow_difficulty(request: HttpRequest) -> tuple[int, list[str]]:
+    """
+    Calcula la dificultad del Proof-of-Work y los motivos de endurecimiento.
+
+    Sube a dificultad 6 (modo Under Attack) cuando el rate global supera el
+    umbral, la IP está en ``BannedIP``, acumula fallos recientes de login o
+    presenta un ``User-Agent`` vacío/headless. En caso normal devuelve 4.
+    """
+    cache.add(_POW_GLOBAL_RATE_CACHE_KEY, 0, timeout=60)
+    try:
+        rate = int(cache.incr(_POW_GLOBAL_RATE_CACHE_KEY))
+    except ValueError:
+        cache.set(_POW_GLOBAL_RATE_CACHE_KEY, 1, timeout=60)
+        rate = 1
+
+    reasons: list[str] = []
+    source_ip = get_client_ip(request)
+
+    if rate > _POW_GLOBAL_RATE_THRESHOLD:
+        reasons.append("global_rate_exceeded")
+
+    if source_ip and await is_ip_banned(source_ip):
+        reasons.append("ip_banned")
+
+    if source_ip:
+        cutoff = timezone.now() - _POW_RECENT_FAILURES_WINDOW
+        try:
+            failures = await TelemetryLog.objects.filter(
+                event_type=TelemetryLog.EventType.LOGIN,
+                payload__success=False,
+                source_ip=source_ip,
+                timestamp__gte=cutoff,
+            ).acount()
+        except Exception:
+            logger.warning(
+                "No se pudieron contar los fallos recientes para el PoW.",
+                exc_info=True,
+            )
+            failures = 0
+        if failures >= _POW_RECENT_FAILURES_THRESHOLD:
+            reasons.append("recent_login_failures")
+
+    user_agent = request.headers.get("User-Agent", "")
+    if not user_agent.strip():
+        reasons.append("missing_user_agent")
+    else:
+        lowered_ua = user_agent.lower()
+        if any(signature in lowered_ua for signature in _POW_SUSPICIOUS_USER_AGENTS):
+            reasons.append("suspicious_user_agent")
+
+    if reasons:
+        return _POW_DIFFICULTY_UNDER_ATTACK, reasons
+    return _POW_DIFFICULTY_NORMAL, []
+
+
+def _challenge_rejection() -> JsonResponse:
+    """Respuesta HTTP 403 uniforme ante un PoW ausente, inválido o reutilizado."""
+    return JsonResponse(
+        {
+            "detail": "Desafío anti-bot inválido o expirado.",
+            "decision": DECISION_BLOCK_AND_REVOKE,
+            "risk_score": 85.0,
+        },
+        status=403,
+    )
+
+
+def _validate_pow(
+    challenge_token: str | None,
+    challenge_solution: str | int | None,
+) -> JsonResponse | None:
+    """
+    Valida el reto Proof-of-Work presentado en ``POST /login``.
+
+    Comprueba firma HMAC, expiración, anti-replay y que el SHA-256 de
+    ``"{token}:{solution}"`` tenga ``difficulty`` ceros iniciales. Devuelve
+    ``None`` si es válido o la respuesta HTTP 403 si falla.
+    """
+    if not challenge_token or challenge_solution is None or challenge_solution == "":
+        return _challenge_rejection()
+
+    payload_b64, separator, signature = challenge_token.rpartition(".")
+    if not separator or not payload_b64 or not signature:
+        return _challenge_rejection()
+
+    expected_signature = hmac.new(
+        settings.SECRET_KEY.encode(),
+        payload_b64.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    if not hmac.compare_digest(expected_signature, signature):
+        return _challenge_rejection()
+
+    try:
+        padding = "=" * (-len(payload_b64) % 4)
+        decoded = base64.urlsafe_b64decode(payload_b64 + padding)
+        challenge = json.loads(decoded)
+        expires_at = int(challenge["exp"])
+        difficulty = int(challenge["difficulty"])
+    except (KeyError, TypeError, ValueError):
+        return _challenge_rejection()
+
+    if expires_at < time.time() or difficulty <= 0:
+        return _challenge_rejection()
+
+    token_hash = hashlib.sha256(challenge_token.encode()).hexdigest()
+    if not cache.add(
+        f"pow_used:{token_hash}", 1, timeout=_POW_USED_TIMEOUT_SECONDS
+    ):
+        # El reto ya se consumió: replay.
+        return _challenge_rejection()
+
+    digest = hashlib.sha256(
+        f"{challenge_token}:{challenge_solution}".encode()
+    ).hexdigest()
+    if not digest.startswith("0" * difficulty):
+        return _challenge_rejection()
+
+    return None
+
+
 async def _recent_login_failures(username: str, source_ip: str | None) -> int:
     """Cuenta logins fallidos recientes por usuario o IP (JSONB sobre telemetría)."""
     cutoff = timezone.now() - LOGIN_FAILURE_WINDOW
@@ -288,6 +460,68 @@ async def _seed_behavior_baseline(user: User, source_ip: str | None, user_agent:
         )
 
 
+@router.get(
+    "/auth/challenge",
+    response=ChallengeOut,
+    summary="Emite un desafío Proof-of-Work anti-bot",
+    description=(
+        "Genera un reto firmado (HMAC-SHA256) con dificultad 4 en condiciones "
+        "normales o 6 en modo Under Attack (rate global, IP baneada, fallos "
+        "recientes o User-Agent headless/CLI)."
+    ),
+)
+async def auth_challenge(request: HttpRequest) -> ChallengeOut:
+    difficulty, reasons = await _compute_pow_difficulty(request)
+
+    payload = {
+        "nonce": secrets.token_hex(16),
+        "exp": int(time.time()) + _POW_CHALLENGE_TTL_SECONDS,
+        "difficulty": difficulty,
+    }
+    payload_json = json.dumps(payload, separators=(",", ":")).encode()
+    payload_b64 = base64.urlsafe_b64encode(payload_json).decode()
+    signature = hmac.new(
+        settings.SECRET_KEY.encode(),
+        payload_b64.encode(),
+        hashlib.sha256,
+    ).hexdigest()
+    challenge_token = f"{payload_b64}.{signature}"
+
+    if difficulty == _POW_DIFFICULTY_UNDER_ATTACK and cache.add(
+        f"pow_alert:{':'.join(reasons)}",
+        1,
+        timeout=_POW_ALERT_TIMEOUT_SECONDS,
+    ):
+        source_ip = get_client_ip(request)
+        user_agent = request.headers.get("User-Agent", "")[:512]
+        await TelemetryLog.objects.acreate(
+            event_type=TelemetryLog.EventType.LOGIN,
+            payload={
+                "channel": "auth-challenge",
+                "difficulty": difficulty,
+                "reasons": reasons,
+                "source_ip": source_ip,
+            },
+            source_ip=source_ip,
+            user_agent=user_agent,
+            risk_score=75.0,
+            decision=TelemetryLog.Decision.REQUIRE_MFA,
+            attack_detected=True,
+        )
+        await asyncio.to_thread(
+            notify_developer,
+            "Hermes-IAM: Modo Under Attack activado (PoW dificultad 6)",
+            (
+                f"IP {source_ip or 'desconocida'} "
+                f"User-Agent: {user_agent!r}. "
+                f"Motivos: {':'.join(reasons)}. "
+                "Decisión: REQUIRE_MFA (PoW dificultad 6)."
+            ),
+        )
+
+    return ChallengeOut(challenge_token=challenge_token, difficulty=difficulty)
+
+
 @router.post(
     "/login",
     response=LoginOut,
@@ -311,6 +545,27 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
             },
             status=403,
         )
+
+    blocked = await _waf_block_if_attack(
+        request,
+        {
+            "username": credentials.username,
+            "password": credentials.password,
+            "HTTP_USER_AGENT": request.META.get("HTTP_USER_AGENT", ""),
+        },
+        event_type=TelemetryLog.EventType.LOGIN,
+        channel="login",
+    )
+    if blocked is not None:
+        return blocked
+
+    # Proof-of-Work obligatorio: sin reto válido no se evalúan credenciales.
+    pow_rejection = _validate_pow(
+        credentials.challenge_token,
+        credentials.challenge_solution,
+    )
+    if pow_rejection is not None:
+        return pow_rejection
 
     user = await User.objects.filter(username=credentials.username).afirst()
 
@@ -432,6 +687,25 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
         )
 
     if result["decision"] == DECISION_REQUIRE_MFA:
+        otp_code = f"{secrets.randbelow(1_000_000):06d}"
+        cache.set(
+            _mfa_otp_key(user.username),
+            otp_code,
+            timeout=MFA_OTP_TTL_SECONDS,
+        )
+        cache.set(
+            _mfa_attempts_key(user.username),
+            0,
+            timeout=MFA_OTP_TTL_SECONDS,
+        )
+        await asyncio.to_thread(
+            notify_developer,
+            "Hermes-IAM: Código MFA de acceso",
+            (
+                "Tu código de verificación de un solo uso es: "
+                f"{otp_code} (expira en 5 min)."
+            ),
+        )
         return JsonResponse(
             {
                 "detail": "Se requiere un segundo factor de autenticación (MFA).",
@@ -449,6 +723,80 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
         expires_in=TOKEN_TTL_SECONDS,
         decision=DECISION_ALLOW,
         risk_score=result["risk_score"],
+        mfa_required=False,
+        detail=None,
+    )
+
+
+@router.post(
+    "/mfa/verify",
+    response=LoginOut,
+    summary="Verifica el segundo factor (MFA) emitido en POST /login",
+    description=(
+        "Valida el código OTP de 6 dígitos (máximo 5 intentos), recalcula el "
+        "baseline de comportamiento para autorizar el nuevo dispositivo/IP y "
+        "devuelve un JWT. 401 si el código es inválido o expiró."
+    ),
+)
+async def mfa_verify(request: HttpRequest, data: MFAVerifyIn) -> HttpResponse:
+    source_ip = client_ip(request)
+    user_agent = request.headers.get("User-Agent", "")
+
+    user = await User.objects.filter(username=data.username).afirst()
+    if user is None or not user.is_active:
+        return JsonResponse(
+            {"detail": "Credenciales inválidas o cuenta inactiva."},
+            status=401,
+        )
+
+    otp_key = _mfa_otp_key(user.username)
+    attempts_key = _mfa_attempts_key(user.username)
+
+    attempts = cache.get(attempts_key, 0) or 0
+    if attempts >= MFA_MAX_ATTEMPTS:
+        cache.delete(otp_key)
+        cache.delete(attempts_key)
+        return JsonResponse(
+            {"detail": "Demasiados intentos MFA. Solicita un nuevo código."},
+            status=401,
+        )
+
+    expected_code = cache.get(otp_key)
+    if not expected_code or not hmac.compare_digest(str(expected_code), data.code):
+        try:
+            attempts = int(cache.incr(attempts_key))
+        except ValueError:
+            cache.set(attempts_key, 1, timeout=MFA_OTP_TTL_SECONDS)
+            attempts = 1
+        if attempts >= MFA_MAX_ATTEMPTS:
+            cache.delete(otp_key)
+            cache.delete(attempts_key)
+        return JsonResponse(
+            {"detail": "Código MFA inválido o expirado."},
+            status=401,
+        )
+
+    cache.delete(otp_key)
+    cache.delete(attempts_key)
+
+    embedding = build_user_embedding(
+        {
+            "source_ip": source_ip,
+            "user_agent": user_agent,
+            "timestamp": timezone.now().isoformat(),
+        }
+    )
+    if embedding is not None:
+        user.behavior_embedding = embedding
+        await user.asave(update_fields=["behavior_embedding"])
+
+    token = create_access_token(user)
+    return LoginOut(
+        access_token=token,
+        token_type=TOKEN_TYPE,
+        expires_in=TOKEN_TTL_SECONDS,
+        decision=DECISION_ALLOW,
+        risk_score=10.0,
         mfa_required=False,
         detail=None,
     )

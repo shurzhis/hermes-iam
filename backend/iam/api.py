@@ -53,8 +53,7 @@ from iam.notifier import coords_for_location, notify_developer
 from iam.pdf_report import generate_pdf_report
 from iam.phishing import (
     RISK_CLEAN,
-    RISK_DANGEROUS,
-    RISK_POSSIBLE,
+    RISK_PHISHING,
     RISK_SUSPICIOUS,
     analyze_email_phishing,
     check_hash_virustotal,
@@ -149,6 +148,10 @@ api.add_router("", threat_intel_router.router)
 MITRE_PHISHING = "T1566"
 MITRE_USER_EXECUTION = "T1204"
 
+#: Umbrales del dictamen de phishing (alineados con iam.phishing).
+PHISHING_SUSPICIOUS_THRESHOLD = 40
+PHISHING_HIGH_THRESHOLD = 75
+
 
 class PhishingAnalyzeIn(Schema):
     """Cuerpo de POST /security/phishing/analyze."""
@@ -161,31 +164,27 @@ class PhishingAnalyzeIn(Schema):
 
 def _verdict_from_risk(risk_score: int) -> str:
     """Traduce una puntuación de riesgo a un dictamen legible."""
-    if risk_score >= 80:
-        return RISK_DANGEROUS
-    if risk_score >= 50:
-        return RISK_POSSIBLE
-    if risk_score > 0:
+    if risk_score >= PHISHING_HIGH_THRESHOLD:
+        return RISK_PHISHING
+    if risk_score >= PHISHING_SUSPICIOUS_THRESHOLD:
         return RISK_SUSPICIOUS
     return RISK_CLEAN
 
 
 def _phishing_severity(risk_score: int) -> str:
     """Mapea el riesgo de phishing a la severidad de ``SecurityFinding``."""
-    if risk_score >= 80:
+    if risk_score >= PHISHING_HIGH_THRESHOLD:
         return SecurityFinding.Severity.CRITICAL
-    if risk_score >= 50:
+    if risk_score >= PHISHING_SUSPICIOUS_THRESHOLD:
         return SecurityFinding.Severity.HIGH
-    if risk_score > 0:
-        return SecurityFinding.Severity.MEDIUM
     return SecurityFinding.Severity.LOW
 
 
 def _phishing_decision(risk_score: int) -> str:
     """Mapea el riesgo de phishing a la decisión de ``TelemetryLog``."""
-    if risk_score >= 80:
+    if risk_score >= PHISHING_HIGH_THRESHOLD:
         return TelemetryLog.Decision.BLOCK_AND_REVOKE
-    if risk_score >= 50:
+    if risk_score >= PHISHING_SUSPICIOUS_THRESHOLD:
         return TelemetryLog.Decision.REQUIRE_MFA
     return TelemetryLog.Decision.ALLOW
 
@@ -221,11 +220,11 @@ async def _record_phishing(
         user_agent=request.META.get("HTTP_USER_AGENT", "")[:512],
         risk_score=float(risk_score),
         decision=_phishing_decision(risk_score),
-        attack_detected=risk_score > 0,
+        attack_detected=risk_score >= PHISHING_SUSPICIOUS_THRESHOLD,
     )
 
     finding = None
-    if risk_score > 0:
+    if risk_score >= PHISHING_SUSPICIOUS_THRESHOLD:
         finding = await SecurityFinding.objects.acreate(
             telemetry_log=telemetry,
             event_type=event_type,
@@ -342,18 +341,60 @@ async def phishing_scan_gmail(request) -> dict:
 
     Ejecuta ``scan_gmail_inbox`` en un hilo para no bloquear el bucle async,
     registra telemetría por cada correo analizado y crea un
-    ``SecurityFinding`` (MITRE T1566) cuando el dictamen tiene riesgo.
+    ``SecurityFinding`` (MITRE T1566) cuando el dictamen es ``SOSPECHOSO`` o
+    ``PHISHING``. Si el análisis no notificó todavía, envía la alerta de
+    phishing por Gmail y marca ``notified`` en el resultado.
     """
     results = await asyncio.to_thread(scan_gmail_inbox)
 
     risky = 0
     max_risk = 0
+    any_notified = False
     for analysis in results:
         risk_score = int(analysis.get("risk_score") or 0)
-        verdict = str(analysis.get("verdict") or RISK_CLEAN)
+        verdict = str(
+            analysis.get("verdict") or _verdict_from_risk(risk_score)
+        )
+        is_risky = (
+            verdict in (RISK_SUSPICIOUS, RISK_PHISHING)
+            or risk_score >= PHISHING_SUSPICIOUS_THRESHOLD
+        )
         max_risk = max(max_risk, risk_score)
-        if risk_score > 0:
+        if is_risky:
             risky += 1
+
+        urls = analysis.get("urls") or [
+            finding.get("indicator", "")
+            for finding in (analysis.get("findings") or [])
+            if finding.get("type") == "url"
+        ]
+
+        notified = bool(analysis.get("notified"))
+        if is_risky and not notified:
+            subject = str(analysis.get("subject") or "sin asunto")
+            alert_subject = (
+                f"[Hermes-IAM] Posible phishing detectado: {subject}"
+            )[:180]
+            alert_message = (
+                f"Remitente: {analysis.get('sender') or '-'}\n"
+                f"Asunto: {subject}\n"
+                f"URLs detectadas: "
+                f"{', '.join(urls) if urls else 'ninguna'}\n"
+                f"Puntaje: {risk_score}/100 ({verdict})"
+            )
+            try:
+                notify_developer(alert_subject, alert_message)
+                notified = True
+            except Exception:  # notify_developer no debería lanzar.
+                notified = False
+
+        classification = str(
+            analysis.get("classification")
+            or ("MALO" if is_risky else "BUENO")
+        )
+        analysis["notified"] = notified
+        analysis["classification"] = classification
+        any_notified = any_notified or notified
 
         await _record_phishing(
             request,
@@ -362,12 +403,13 @@ async def phishing_scan_gmail(request) -> dict:
             risk_score=risk_score,
             ai_diagnosis=(
                 f"Análisis de correo {analysis.get('message_uid', '')}: "
-                f"{verdict} ({risk_score}/100)."
+                f"{verdict} ({risk_score}/100), clasificación "
+                f"{classification}."
             ),
             remediation=(
                 "No abrir enlaces ni adjuntos; verificar remitente y "
                 "reportar el correo al equipo de seguridad."
-                if risk_score > 0
+                if is_risky
                 else None
             ),
             payload={
@@ -376,7 +418,10 @@ async def phishing_scan_gmail(request) -> dict:
                 "reply_to": analysis.get("reply_to", ""),
                 "subject": analysis.get("subject", ""),
                 "verdict": verdict,
+                "classification": classification,
                 "risk_score": risk_score,
+                "urls": urls,
+                "notified": notified,
                 "findings": analysis.get("findings", []),
             },
         )
@@ -387,7 +432,11 @@ async def phishing_scan_gmail(request) -> dict:
         max_risk,
         risky,
     )
-    return {"results": results, "spoken_reply": spoken_reply}
+    return {
+        "results": results,
+        "notified": any_notified,
+        "spoken_reply": spoken_reply,
+    }
 
 
 @api.post("/security/phishing/analyze", tags=["phishing"])

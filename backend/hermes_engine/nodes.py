@@ -161,7 +161,7 @@ async def login_context_node(state: IAMState) -> IAMState:
 
     if user is not None and user.behavior_embedding is not None:
         row = await (
-            User.objects.afilter(pk=user.pk)
+            User.objects.filter(pk=user.pk)
             .annotate(
                 behavior_distance=CosineDistance(
                     "behavior_embedding",
@@ -308,6 +308,21 @@ def _apply_guardrails(state: IAMState, assessment: LLMAssessment) -> LLMAssessme
     return LLMAssessment.model_validate(data)
 
 
+def _extract_json_block(content: Any) -> str:
+    """Devuelve el bloque ``{...}`` de la respuesta del LLM, sin Markdown."""
+    if isinstance(content, list):
+        content = "".join(
+            str(block.get("text", "")) if isinstance(block, Mapping) else str(block)
+            for block in content
+        )
+    text = str(content)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end < start:
+        raise ValueError("La respuesta del LLM no contiene un objeto JSON.")
+    return text[start : end + 1]
+
+
 async def llm_analysis_node(state: IAMState) -> IAMState:
     try:
         llm = ChatOpenAI(
@@ -320,8 +335,8 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
                 )
             },
             temperature=0.0,
-            timeout=20.0,
-            max_retries=1,
+            timeout=12.0,
+            max_retries=0,
         )
         context = {
             "event_type": state["event_type"],
@@ -331,29 +346,40 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
             "behavior_anomaly": state.get("behavior_anomaly", False),
             "is_cli": state.get("is_cli", False),
         }
-        assessment = await llm.with_structured_output(LLMAssessment).ainvoke(
+        response = await llm.ainvoke(
             [
                 SystemMessage(
                     content=(
+                        "Responde exclusivamente con un objeto JSON válido, sin "
+                        "Markdown ni texto extra. El objeto debe usar exactamente "
+                        "estas claves de LLMAssessment: "
+                        '"decision" (string: "ALLOW" | "REQUIRE_MFA" | '
+                        '"BLOCK_AND_REVOKE"), '
+                        '"risk_score" (número entre 0 y 100), '
+                        '"attack_detected" (booleano), '
+                        '"attack_type" (string o null), '
+                        '"ai_diagnosis" (string no vacío), '
+                        '"remediation" (string o null). '
                         "Eres el analista Purple Team de Hermes-IAM. Evalúa LOGIN y "
-                        "HONEYPOT. Usa risk_score de 0 a 100. ALLOW solo para "
-                        "comportamiento benigno; REQUIRE_MFA para dudas; "
-                        "BLOCK_AND_REVOKE para ataques confirmados o riesgo >= 70. "
-                        "Todo acceso a un honeypot es hostil. No inventes evidencias. "
-                        "Cuando una auditoría técnica requiera remediation, incluye "
-                        "primero '### Explicación y solución' y después '### Artefacto "
-                        "corregido' con un bloque Markdown copiable/aplicable, sin "
-                        "placeholders: código seguro parametrizado o JWT HS256/RS256 "
-                        "con exp para AppSec; bloques y comandos exactos de sshd_config "
-                        "y permisos para Linux; políticas IAM y reglas Security Group "
-                        "de mínimo privilegio para Cloud. Nunca incluyas secretos."
+                        "HONEYPOT. ALLOW solo para comportamiento benigno; "
+                        "REQUIRE_MFA para dudas; BLOCK_AND_REVOKE para ataques "
+                        "confirmados o riesgo >= 70. Todo acceso a un honeypot es "
+                        "hostil. No inventes evidencias. Cuando una auditoría técnica "
+                        "requiera remediation, incluye primero '### Explicación y "
+                        "solución' y después '### Artefacto corregido' con un bloque "
+                        "Markdown copiable/aplicable, sin placeholders: código seguro "
+                        "parametrizado o JWT HS256/RS256 con exp para AppSec; bloques "
+                        "y comandos exactos de sshd_config y permisos para Linux; "
+                        "políticas IAM y reglas Security Group de mínimo privilegio "
+                        "para Cloud. Nunca incluyas secretos."
                     )
                 ),
                 HumanMessage(content=json.dumps(context, ensure_ascii=False, default=str)),
             ]
         )
-        if not isinstance(assessment, LLMAssessment):
-            assessment = LLMAssessment.model_validate(assessment)
+        assessment = LLMAssessment.model_validate(
+            json.loads(_extract_json_block(response.content))
+        )
     except Exception:
         logger.exception("Falló el análisis LLM; se aplicará la política local.")
         assessment = _fallback_assessment(state)

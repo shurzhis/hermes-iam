@@ -8,11 +8,39 @@ from ninja import Field, Schema
 from pydantic import SecretStr, field_validator
 
 
+class ChallengeOut(Schema):
+    """Respuesta del reto Proof-of-Work previo a POST /login.
+
+    ``challenge_token`` identifica el reto emitido y ``difficulty`` es el
+    número de bits de dificultad que el cliente debe resolver antes de
+    presentar la solución en ``LoginIn``.
+    """
+
+    challenge_token: str
+    difficulty: int
+
+
 class LoginIn(Schema):
-    """Cuerpo de POST /login. La contraseña nunca se persiste ni se loguea."""
+    """Cuerpo de POST /login. La contraseña nunca se persiste ni se loguea.
+
+    ``challenge_token`` y ``challenge_solution`` son opcionales para el
+    Proof-of-Work: los llamados internos que no presentan reto siguen
+    funcionando sin romperse.
+    """
 
     username: str = Field(..., min_length=1, max_length=150)
     password: str = Field(..., min_length=1, max_length=128)
+    challenge_token: str | None = None
+    challenge_solution: str | int | None = None
+
+    @field_validator("challenge_solution", mode="before")
+    @classmethod
+    def _coerce_challenge_solution(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int):
+            return str(value)
+        return value
 
 
 class LoginOut(Schema):
@@ -25,6 +53,13 @@ class LoginOut(Schema):
     risk_score: float
     mfa_required: bool = False
     detail: str | None = None
+
+
+class MFAVerifyIn(Schema):
+    """Cuerpo de POST /mfa/verify con el segundo factor emitido en /login."""
+
+    username: str = Field(..., min_length=1, max_length=150)
+    code: str = Field(..., min_length=1, max_length=16)
 
 
 class AuditCodeIn(Schema):
@@ -418,22 +453,54 @@ class VoiceTranscribeOut(Schema):
 
 
 class ThreatIntelSyncOut(Schema):
-    """Respuesta de POST /threat-intel/sync (catálogo CISA KEV → pgvector).
+    """Respuesta de POST /threat-intel/sync (CISA KEV + NIST NVD → pgvector).
 
-    ``cves`` son los identificadores indexados en esta pasada; la
-    sincronización es idempotente (``aupdate_or_create`` por CVE).
+    ``cves`` y las claves ``created``/``updated``/``skipped`` describen la
+    pasada de CISA KEV (compatibilidad histórica). ``kev_synced`` y
+    ``nvd_synced`` separan los registros indexados por fuente; ``nvd_cves``
+    lista los CVEs críticos de NIST NVD. La sincronización es idempotente
+    (``aupdate_or_create`` por CVE).
     """
 
-    synced: int = Field(..., ge=0, description="Vulnerabilidades indexadas en total.")
-    created: int = Field(..., ge=0, description="Fragmentos creados en esta pasada.")
-    updated: int = Field(..., ge=0, description="Fragmentos actualizados (idempotencia).")
-    skipped: int = Field(0, ge=0, description="Entradas descartadas por CVE inválido.")
-    source: str = Field(..., description="URL pública del feed sincronizado.")
+    synced: int = Field(..., ge=0, description="Vulnerabilidades CISA KEV indexadas.")
+    created: int = Field(..., ge=0, description="Fragmentos KEV creados en esta pasada.")
+    updated: int = Field(..., ge=0, description="Fragmentos KEV actualizados (idempotencia).")
+    skipped: int = Field(0, ge=0, description="Entradas KEV descartadas por CVE inválido.")
+    source: str = Field(..., description="URL pública del feed CISA KEV sincronizado.")
     catalog_version: str | None = None
     date_released: str | None = None
     cves: list[str] = Field(
         default_factory=list,
-        description="CVEs indexados (las últimas N por dateAdded).",
+        description="CVEs KEV indexados (las últimas N por dateAdded).",
+    )
+    kev_synced: int = Field(
+        0, ge=0, description="Registros CISA KEV creados o actualizados."
+    )
+    nvd_synced: int = Field(
+        0, ge=0, description="Registros NIST NVD creados o actualizados."
+    )
+    nvd_created: int = Field(
+        0, ge=0, description="CVEs críticos de NVD creados en esta pasada."
+    )
+    nvd_updated: int = Field(
+        0, ge=0, description="CVEs críticos de NVD actualizados (idempotencia)."
+    )
+    nvd_skipped: int = Field(
+        0, ge=0, description="Entradas de NVD descartadas por CVE inválido."
+    )
+    nvd_source: str | None = Field(
+        None, description="Endpoint de NIST NVD API v2.0 consultado."
+    )
+    nvd_cves: list[str] = Field(
+        default_factory=list,
+        description="CVEs críticos recientes indexados desde NIST NVD.",
+    )
+    nvd_error: str | None = Field(
+        None,
+        description=(
+            "Motivo por el que NVD se omitió (rate-limit/timeout); null si "
+            "la consulta fue correcta. CISA KEV se sincroniza igualmente."
+        ),
     )
 
 
@@ -449,11 +516,13 @@ __all__ = [
     "AuditLinuxIn",
     "AuditLinuxOut",
     "BannedIPOut",
+    "ChallengeOut",
     "ChatEvaluationOut",
     "ChatIn",
     "ChatOut",
     "LoginIn",
     "LoginOut",
+    "MFAVerifyIn",
     "RemediationIn",
     "RemediationOut",
     "TelemetryListOut",

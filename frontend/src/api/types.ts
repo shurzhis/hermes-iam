@@ -46,10 +46,20 @@ export interface HermesEvaluation {
 
 /* ---------- POST /login (LoginIn / LoginOut) ---------- */
 
-/** LoginIn: solo username/password; la IP se simula vía cabecera. */
+/**
+ * LoginIn: credenciales + solución opcional del Proof-of-Work.
+ * La IP se simula vía cabecera `X-Forwarded-For`. El backend acepta la
+ * ausencia de `challenge_token`/`challenge_solution` (llamados internos),
+ * pero el formulario siempre resuelve el reto de `GET /auth/challenge`
+ * antes de presentar la solución.
+ */
 export interface LoginPayload {
   username: string
   password: string
+  /** Token del reto emitido por GET /auth/challenge. */
+  challenge_token?: string | null
+  /** Nonce resuelto: SHA-256(`${challenge_token}:${nonce}`) inicia en ceros. */
+  challenge_solution?: string | null
 }
 
 /**
@@ -66,6 +76,15 @@ export interface LoginResponse {
   risk_score?: number
   mfa_required?: boolean
   detail?: string | null
+}
+
+/**
+ * POST /mfa/verify — verificación del segundo factor tras un login 202
+ * (REQUIRE_MFA). El `code` es el TOTP de 6 dígitos del usuario.
+ */
+export interface MFAVerifyPayload {
+  username: string
+  code: string
 }
 
 /* ---------- POST /api/iam/audit-code (AuditCodeIn) ---------- */

@@ -48,6 +48,14 @@ RISK_SUSPICIOUS = "SOSPECHOSO"
 RISK_PHISHING = "PHISHING"
 RISK_CLEAN = "LIMPIO"
 
+#: Umbrales del dictamen global de phishing.
+SUSPICIOUS_SCORE = 40
+PHISHING_SCORE = 75
+
+#: Clasificación resumida del dictamen (resumen para clientes/telemetría).
+CLASSIFICATION_GOOD = "BUENO"
+CLASSIFICATION_BAD = "MALO"
+
 #: TLDs usados con frecuencia en campañas de phishing.
 _RISKY_TLDS = (".xyz", ".tk", ".top")
 
@@ -84,6 +92,7 @@ _WEIGHT_NO_TLS = 20
 _WEIGHT_SUBDOMAIN = 15
 _WEIGHT_CREDENTIAL_PATH = 30
 _WEIGHT_RESERVED_DOMAIN = 40
+_WEIGHT_HTTP_COMBO = 10
 
 #: Pesos de las señales de ingeniería social en asunto/cuerpo.
 _WEIGHT_CONTENT_URGENCY = 18
@@ -215,13 +224,15 @@ def _with_note(result: dict, note: str) -> dict:
 
 
 def _verdict_from_score(score: int) -> str:
-    """Traduce una puntuación heurística a veredicto."""
+    """Traduce una puntuación heurística al dictamen de phishing.
 
-    if score >= 80:
-        return RISK_DANGEROUS
-    if score >= 50:
-        return RISK_POSSIBLE
-    if score > 0:
+    ``LIMPIO`` por debajo de 40, ``SOSPECHOSO`` entre 40 y 74 y ``PHISHING``
+    a partir de 75.
+    """
+
+    if score >= PHISHING_SCORE:
+        return RISK_PHISHING
+    if score >= SUSPICIOUS_SCORE:
         return RISK_SUSPICIOUS
     return RISK_CLEAN
 
@@ -338,13 +349,22 @@ def _has_double_extension(name: str) -> bool:
 
 
 def _heuristic_url(url: str) -> dict:
-    """Evalúa una URL con reglas locales cuando VirusTotal no está disponible."""
+    """Evalúa una URL con reglas locales cuando VirusTotal no está disponible.
+
+    Combina señales de transporte (``http://`` sin TLS), de suplantación
+    (dominios reservados, TLDs de riesgo, punycode, subdominios) y de robo de
+    credenciales en la ruta. Una URL sin TLS que además muestre señales de
+    suplantación recibe un peso adicional.
+    """
 
     reasons: list[str] = []
     score = 0
     host = _url_host(url)
+    no_tls = _url_scheme(url) == "http"
+    reserved = _has_reserved_domain(host) if host else False
+    risky_tld = _has_risky_tld(host) if host else False
 
-    if _url_scheme(url) == "http":
+    if no_tls:
         reasons.append("sin TLS (http://)")
         score += _WEIGHT_NO_TLS
 
@@ -355,10 +375,10 @@ def _heuristic_url(url: str) -> dict:
         if "xn--" in host:
             reasons.append("dominio punycode (xn--)")
             score += _WEIGHT_PUNYCODE
-        if _has_risky_tld(host):
+        if risky_tld:
             reasons.append("TLD de alto riesgo (.xyz/.tk/.top)")
             score += _WEIGHT_TLD
-        if _has_reserved_domain(host):
+        if reserved:
             reasons.append("dominio reservado/de prueba")
             score += _WEIGHT_RESERVED_DOMAIN
         if _has_deep_subdomain(host):
@@ -373,6 +393,16 @@ def _heuristic_url(url: str) -> dict:
             + ")"
         )
         score += _WEIGHT_CREDENTIAL_PATH
+
+    # Combinar señales de transporte, suplantación y robo de credenciales
+    # refuerza la heurística frente a enlaces que aislados parecerían benignos.
+    if (no_tls and (credential_keywords or reserved or risky_tld)) or (
+        credential_keywords and (reserved or risky_tld)
+    ):
+        reasons.append(
+            "combinación de señales de phishing (TLS/dominio/credenciales)"
+        )
+        score += _WEIGHT_HTTP_COMBO
 
     basename = _url_basename(url)
     if _has_double_extension(basename):
@@ -849,14 +879,18 @@ def _format_alert(
     findings: list[dict],
     verdict: str,
     risk_score: int,
+    urls: list[str] | None = None,
 ) -> tuple[str, str]:
     """Construye asunto y cuerpo de la alerta con el correo citado."""
 
+    urls = urls or []
     lines = [
         f"Dictamen: {verdict} (risk_score={risk_score}/100)",
-        f"De: {sender or '-'}",
+        f"Puntaje: {risk_score}/100",
+        f"Remitente: {sender or '-'}",
         f"Reply-To: {reply_to or '-'}",
         f"Asunto: {subject or '-'}",
+        f"URLs detectadas: {', '.join(urls) if urls else 'ninguna'}",
         "",
         "Hallazgos:",
     ]
@@ -884,7 +918,9 @@ def _format_alert(
     quoted_lines = header + (body or "").splitlines()
     lines.extend(f"> {line}" for line in quoted_lines)
 
-    alert_subject = f"[PHISHING] {verdict} - {subject or 'sin asunto'}"[:150]
+    alert_subject = (
+        f"[Hermes-IAM] Posible phishing detectado: {subject or 'sin asunto'}"
+    )[:180]
     return alert_subject, "\n".join(lines)
 
 
@@ -902,18 +938,21 @@ def analyze_email_phishing(
     texto, adjuntos (preferentemente con su ``sha256``), posibles
     suplantaciones entre ``From`` y ``Reply-To`` y señales de ingeniería
     social (urgencia/amenaza de suspensión junto a petición de contraseña,
-    código MFA o verificación de acceso). Si algún hallazgo tiene riesgo,
-    envía el dictamen y el correo completo citado a ``notify_developer``.
+    código MFA o verificación de acceso). Cuando el dictamen es
+    ``SOSPECHOSO`` o ``PHISHING`` envía una alerta por Gmail mediante
+    ``notify_developer`` con el remitente, las URLs detectadas y el puntaje.
 
-    Retorna un dictamen con ``findings``, ``risk_score``, ``verdict``,
-    ``has_risk`` y el resultado de la notificación.
+    Retorna un dictamen con ``findings``, ``urls``, ``risk_score``,
+    ``verdict`` (``LIMPIO``/``SOSPECHOSO``/``PHISHING``), ``classification``
+    (``BUENO``/``MALO``), ``has_risk`` y el resultado de la notificación.
     """
 
     attachments = attachments or []
     findings: list[dict] = []
 
-    # URLs en asunto y cuerpo.
-    for url in _extract_urls(f"{subject or ''}\n{body or ''}"):
+    # URLs detectadas en asunto y cuerpo (se incluyen en la alerta).
+    urls = _extract_urls(f"{subject or ''}\n{body or ''}")
+    for url in urls:
         findings.append(check_url_virustotal(url))
 
     # Hashes MD5/SHA1/SHA256 en el texto.
@@ -950,29 +989,32 @@ def analyze_email_phishing(
 
     risk_score = max((finding["risk_score"] for finding in findings), default=0)
     # Combinar señales de URL y de contenido eleva el riesgo global.
-    if url_scores and max(url_scores) >= 40 and content_score >= 50:
+    if url_scores and max(url_scores) >= SUSPICIOUS_SCORE and content_score >= 50:
         risk_score = min(95, risk_score + 10)
 
-    if risk_score >= 75:
-        verdict = RISK_PHISHING
-    else:
-        verdict = _verdict_from_score(risk_score)
-    has_risk = content_finding is not None or any(
-        finding["risk_score"] > 0 for finding in findings
+    verdict = _verdict_from_score(risk_score)
+    classification = (
+        CLASSIFICATION_BAD
+        if verdict in (RISK_SUSPICIOUS, RISK_PHISHING)
+        else CLASSIFICATION_GOOD
     )
+    has_risk = classification == CLASSIFICATION_BAD
 
     report: dict = {
         "sender": sender or "",
         "reply_to": reply_to or "",
         "subject": subject or "",
+        "urls": urls,
         "findings": findings,
         "risk_score": risk_score,
         "verdict": verdict,
+        "classification": classification,
         "has_risk": has_risk,
         "notified": False,
         "notification": {},
     }
 
+    # Solo se alerta cuando el correo es SOSPECHOSO o PHISHING.
     if has_risk:
         alert_subject, alert_message = _format_alert(
             sender,
@@ -982,18 +1024,23 @@ def analyze_email_phishing(
             findings,
             verdict,
             risk_score,
+            urls=urls,
         )
         try:
             notification = notify_developer(alert_subject, alert_message)
+            if isinstance(notification, dict):
+                report["notification"] = notification
+            else:
+                report["notification"] = {"gmail": bool(notification)}
+            report["notified"] = True
         except Exception as exc:  # notify_developer no debería lanzar.
             logger.warning("analyze_email_phishing: fallo al notificar: %s", exc)
-            notification = {"telegram": False, "gmail": False, "logged": False}
-        report["notification"] = notification
-        report["notified"] = bool(
-            notification.get("telegram")
-            or notification.get("gmail")
-            or notification.get("logged")
-        )
+            report["notification"] = {
+                "telegram": False,
+                "gmail": False,
+                "logged": False,
+            }
+            report["notified"] = False
 
     return report
 

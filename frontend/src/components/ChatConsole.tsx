@@ -7,10 +7,7 @@ import {
   hermesApi,
   toApiErrorMessage,
 } from '../api/client'
-import type {
-  PhishingFileScanResponse,
-  PhishingGmailScanResponse,
-} from '../api/client'
+import type { PhishingFileScanResponse } from '../api/client'
 import { mentionsHoneypot, runFallbackAudit } from '../chat/intent'
 import type { ChatEntry, ChatRole, SystemTone } from '../chat/types'
 import { formatClock } from '../utils/severity'
@@ -18,6 +15,7 @@ import { buildSpokenText, useHermesVoice } from '../hooks/useHermesVoice'
 import ApiSelect from './ApiSelect'
 import ChatMessage from './ChatMessage'
 import { EvaluationActionsContext, downloadReportPdf } from './EvaluationView'
+import GmailPhishingPanel from './GmailPhishingPanel'
 import LoginBar from './LoginBar'
 
 /**
@@ -168,37 +166,6 @@ function firstNumber(...values: unknown[]): number | undefined {
   return undefined
 }
 
-/** URL / hash / adjunto como texto, venga como string o como objeto. */
-function indicatorValue(item: unknown): string {
-  if (typeof item === 'string') return item
-  const record = asRecord(item)
-  return (
-    firstString(record, [
-      'value',
-      'url',
-      'hash',
-      'sha256',
-      'name',
-      'filename',
-      'attachment',
-      'indicator',
-    ]) ?? ''
-  )
-}
-
-function indicatorVerdict(item: unknown): unknown {
-  const record = asRecord(item)
-  if (record === null) return undefined
-  return (
-    record.verdict ??
-    record.status ??
-    record.classification ??
-    record.risk_level ??
-    record.risk ??
-    record.severity
-  )
-}
-
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
   const units = ['B', 'KB', 'MB', 'GB'] as const
@@ -274,7 +241,7 @@ const SUGGESTIONS: readonly Suggestion[] = [
   },
   { id: 'code', label: 'auditar código backend', order: CODE_TEMPLATE },
   { id: 'api', label: 'auditar api / endpoint', action: 'api-form' },
-  { id: 'gmail', label: '🎣 escanear gmail', action: 'scan-gmail' },
+  { id: 'gmail', label: '[📧 escanear gmail]', action: 'scan-gmail' },
   { id: 'file', label: '🧬 analizar archivo', action: 'scan-file' },
   { id: 'honeypot', label: '⚡ disparar honeytoken', action: 'honeypot' },
 ]
@@ -312,6 +279,8 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
   const [thinking, setThinking] = useState(false)
   /** Mini-selector "auditar api / endpoint" desplegado (ApiSelect). */
   const [apiFormOpen, setApiFormOpen] = useState(false)
+  /** Modal de análisis de correos Gmail (POST /security/phishing/scan-gmail). */
+  const [gmailPanelOpen, setGmailPanelOpen] = useState(false)
   const nextIdRef = useRef(WELCOME_COUNT)
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
@@ -387,71 +356,6 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
     voice.speak(spoken.length > 0 ? buildSpokenText(spoken) : '')
   }
 
-  /** Vuelca cada URL/hash/adjunto como línea con su tono rojo o ámbar. */
-  function appendIndicators(
-    label: string,
-    items: unknown,
-    inherited: PhishingSeverity,
-  ): void {
-    if (!Array.isArray(items)) return
-    for (const item of items) {
-      const value = indicatorValue(item)
-      if (value.length === 0) continue
-      const rawVerdict = indicatorVerdict(item)
-      const explicit = severityFromVerdict(rawVerdict)
-      const severity = explicit === 'neutral' ? inherited : explicit
-      addEntry('system', `   ↳ ${label}: ${value} · ${verdictLabel(severity, rawVerdict)}`, {
-        tone: toneForSeverity(severity),
-      })
-    }
-  }
-
-  /** Pinta el resultado de POST /security/phishing/scan-gmail. */
-  function renderGmailScan(data: PhishingGmailScanResponse): void {
-    const candidates = data.emails ?? data.results ?? data.messages ?? []
-    const emails = Array.isArray(candidates) ? candidates : []
-    const analyzed = firstNumber(data.analyzed, data.count) ?? emails.length
-    addEntry('system', `🎣 gmail · ${analyzed} correo(s) analizado(s)`, { tone: 'ok' })
-    if (emails.length === 0) {
-      addEntry('system', 'el escáner no devolvió correos con indicadores', { tone: 'warn' })
-    }
-    emails.forEach((email, index) => {
-      const record = asRecord(email) ?? {}
-      const subject = firstString(record, ['subject', 'asunto']) ?? '(sin asunto)'
-      const sender =
-        firstString(record, ['from', 'sender', 'remitente']) ?? '(remitente desconocido)'
-      const rawVerdict = firstString(record, [
-        'verdict',
-        'classification',
-        'status',
-        'risk_level',
-        'risk',
-        'severity',
-        'threat_level',
-      ])
-      let severity = severityFromVerdict(rawVerdict)
-      // Sin dictamen explícito del correo: hereda el peor de sus indicadores.
-      if (severity === 'neutral') {
-        for (const list of [record.urls, record.hashes, record.attachments, record.indicators]) {
-          if (!Array.isArray(list)) continue
-          for (const item of list) {
-            severity = maxSeverity(severity, severityFromVerdict(indicatorVerdict(item)))
-          }
-        }
-      }
-      addEntry(
-        'system',
-        `✉ correo ${index + 1} · de: ${sender} · asunto: ${subject} · ${verdictLabel(severity, rawVerdict)}`,
-        { tone: toneForSeverity(severity) },
-      )
-      appendIndicators('URL', record.urls, severity)
-      appendIndicators('hash', record.hashes, severity)
-      appendIndicators('adjunto', record.attachments, severity)
-      appendIndicators('indicador', record.indicators, severity)
-    })
-    speakSpokenReply(data.spoken_reply)
-  }
-
   /** Pinta el resultado de POST /security/phishing/scan-file. */
   function renderFileScan(file: File, data: PhishingFileScanResponse): void {
     const root = asRecord(data) ?? {}
@@ -490,29 +394,6 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
       { tone: toneForSeverity(severity) },
     )
     speakSpokenReply(data.spoken_reply)
-  }
-
-  /**
-   * POST /security/phishing/scan-gmail: analiza el buzón, pinta cada
-   * correo (rojo PELIGROSO / ámbar POSIBLE MALICIOSO) y locuciona el
-   * spoken_reply devuelto por el motor.
-   */
-  async function scanGmail(): Promise<void> {
-    if (thinking) return
-    addEntry('operator', '🎣 escanear gmail')
-    addEntry('system', 'escaneando Gmail → POST /security/phishing/scan-gmail…', {
-      tone: 'warn',
-    })
-    setThinking(true)
-    try {
-      const data = await hermesApi.scanPhishingGmail({ token })
-      renderGmailScan(data)
-    } catch (cause) {
-      addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
-      voice.speak('')
-    } finally {
-      setThinking(false)
-    }
   }
 
   /**
@@ -772,7 +653,7 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
       return
     }
     if (suggestion.action === 'scan-gmail') {
-      void scanGmail()
+      setGmailPanelOpen(true)
       return
     }
     if (suggestion.action === 'scan-file') {
@@ -949,6 +830,11 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
           </button>
         </form>
       </footer>
+      <GmailPhishingPanel
+        open={gmailPanelOpen}
+        token={token}
+        onClose={() => setGmailPanelOpen(false)}
+      />
     </section>
   )
 }

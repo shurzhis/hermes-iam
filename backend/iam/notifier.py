@@ -19,6 +19,9 @@ import smtplib
 from email.message import EmailMessage
 
 import httpx
+from dotenv import load_dotenv
+
+load_dotenv()
 
 logger = logging.getLogger(__name__)
 
@@ -167,12 +170,12 @@ def _send_telegram(subject: str, message: str) -> bool:
     if not token or not chat_id:
         return False
 
-    text = f"*{subject}*\n\n{message}"
+    text = f"{subject}\n\n{message}"
     url = f"https://api.telegram.org/bot{token}/sendMessage"
     try:
         response = httpx.post(
             url,
-            json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"},
+            json={"chat_id": chat_id, "text": text},
             timeout=5.0,
         )
         response.raise_for_status()

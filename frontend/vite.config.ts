@@ -19,6 +19,8 @@ export default defineConfig({
       '/remediate': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/report': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/webhooks': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/auth/challenge': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/auth/login-sim': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/auth': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/security': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/telemetry': { target: 'http://127.0.0.1:8000', changeOrigin: true },

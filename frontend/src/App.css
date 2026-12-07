@@ -1136,3 +1136,373 @@ textarea:focus {
     animation: none !important;
   }
 }
+
+/* ---------- Modal de análisis de correos Gmail ---------- */
+
+.gmail-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  background: rgba(0, 0, 0, 0.76);
+  backdrop-filter: blur(2px);
+}
+
+.gmail-panel {
+  display: flex;
+  flex-direction: column;
+  width: min(800px, 100%);
+  max-height: min(86vh, 900px);
+  border: 1px solid rgba(0, 255, 65, 0.55);
+  background: rgba(2, 8, 4, 0.98);
+  box-shadow:
+    0 0 0 1px rgba(0, 255, 65, 0.12),
+    0 18px 60px rgba(0, 0, 0, 0.72);
+  color: var(--text);
+}
+
+.gmail-panel__header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 16px 12px;
+  border-bottom: 1px solid rgba(0, 255, 65, 0.45);
+  background: rgba(0, 0, 0, 0.6);
+}
+
+.gmail-panel__header h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 2px;
+  color: var(--green);
+  text-shadow: 0 0 10px rgba(0, 255, 65, 0.45);
+}
+
+.gmail-panel__sub {
+  margin: 5px 0 0;
+  font-size: 10.5px;
+  color: var(--text-dim);
+}
+
+.gmail-panel__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+
+.gmail-panel__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 14px 16px 18px;
+}
+
+.gmail-note {
+  margin: 0;
+  padding: 9px 11px;
+  border-left: 2px solid rgba(0, 255, 65, 0.4);
+  background: rgba(0, 255, 65, 0.045);
+  font-size: 12px;
+  color: var(--text);
+}
+
+.gmail-note--live {
+  border-left-color: var(--green);
+  color: var(--green-bright);
+}
+
+.gmail-note--error {
+  border-left-color: var(--red);
+  background: rgba(255, 59, 59, 0.08);
+  color: #ff8a8a;
+}
+
+.gmail-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  margin-bottom: 12px;
+  padding: 8px 11px;
+  border: 1px solid rgba(0, 255, 65, 0.22);
+  background: rgba(0, 255, 65, 0.04);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.gmail-summary__good {
+  color: var(--green);
+}
+
+.gmail-summary__bad {
+  color: var(--red);
+}
+
+.gmail-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gmail-card {
+  padding: 11px 12px;
+  border: 1px solid rgba(0, 255, 65, 0.22);
+  border-left-width: 3px;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.gmail-card--bad {
+  border-color: rgba(255, 59, 59, 0.45);
+  border-left-color: var(--red);
+  background: rgba(255, 59, 59, 0.035);
+}
+
+.gmail-card--good {
+  border-left-color: var(--green);
+}
+
+.gmail-card__top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+.gmail-badge {
+  padding: 3px 8px;
+  border: 1px solid;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  white-space: nowrap;
+}
+
+.gmail-badge--good {
+  border-color: rgba(0, 255, 65, 0.6);
+  background: rgba(0, 255, 65, 0.12);
+  color: var(--green);
+}
+
+.gmail-badge--bad {
+  border-color: rgba(255, 59, 59, 0.7);
+  background: rgba(255, 59, 59, 0.14);
+  color: #ff6b6b;
+}
+
+.gmail-card__risk {
+  font-size: 10.5px;
+  letter-spacing: 0.5px;
+  color: var(--text-dim);
+}
+
+.gmail-card__risk strong {
+  color: var(--green-bright);
+  font-size: 12px;
+}
+
+.gmail-card--bad .gmail-card__risk strong {
+  color: #ff8a8a;
+}
+
+.gmail-card__meta {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 3px;
+  margin: 0 0 9px;
+}
+
+.gmail-card__meta > div {
+  display: grid;
+  grid-template-columns: 78px 1fr;
+  gap: 8px;
+}
+
+.gmail-card__meta dt {
+  font-size: 10px;
+  letter-spacing: 0.8px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.gmail-card__meta dd {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.gmail-card__section {
+  margin-bottom: 8px;
+}
+
+.gmail-card__label {
+  margin: 0 0 5px;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 1px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.gmail-card__empty {
+  margin: 0;
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.gmail-reasons {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gmail-reason {
+  position: relative;
+  padding: 3px 7px 3px 18px;
+  border: 1px solid rgba(0, 255, 65, 0.14);
+  background: rgba(0, 0, 0, 0.4);
+  font-size: 11px;
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+
+.gmail-reason::before {
+  content: '·';
+  position: absolute;
+  left: 7px;
+  color: var(--green);
+}
+
+.gmail-reason--bad {
+  border-color: rgba(255, 59, 59, 0.32);
+  color: #ffc9c9;
+}
+
+.gmail-reason--bad::before {
+  color: #ff6b6b;
+}
+
+.gmail-indicators {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.gmail-indicator {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  padding: 4px 7px;
+  border: 1px solid rgba(0, 255, 65, 0.14);
+  background: rgba(0, 0, 0, 0.4);
+  font-size: 11px;
+}
+
+.gmail-indicator--danger {
+  border-color: rgba(255, 59, 59, 0.4);
+}
+
+.gmail-indicator--warn {
+  border-color: rgba(255, 176, 0, 0.4);
+}
+
+.gmail-indicator__label {
+  padding: 1px 5px;
+  border: 1px solid rgba(0, 255, 65, 0.3);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: var(--text-dim);
+}
+
+.gmail-indicator code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--green-bright);
+  overflow-wrap: anywhere;
+}
+
+.gmail-indicator__verdict {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--amber);
+}
+
+.gmail-indicator--danger .gmail-indicator__verdict {
+  color: #ff6b6b;
+}
+
+.gmail-indicator--ok .gmail-indicator__verdict {
+  color: var(--green);
+}
+
+.gmail-card__alert {
+  margin: 0;
+  padding-top: 7px;
+  border-top: 1px dashed rgba(0, 255, 65, 0.16);
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+.gmail-card__alert--sent {
+  color: var(--green);
+}
+
+.gmail-card__alert--not-sent {
+  color: #ff8a8a;
+}
+
+.gmail-card__alert-detail {
+  color: var(--text-dim);
+}
+
+.gmail-spoken {
+  margin: 12px 0 0;
+  padding: 9px 11px;
+  border: 1px dashed rgba(0, 255, 65, 0.3);
+  font-size: 11.5px;
+  color: var(--green-bright);
+}
+
+@media (max-width: 620px) {
+  .gmail-modal {
+    padding: 10px;
+  }
+
+  .gmail-panel {
+    max-height: 92vh;
+  }
+
+  .gmail-panel__header {
+    flex-direction: column;
+  }
+
+  .gmail-panel__actions {
+    justify-content: flex-start;
+  }
+
+  .gmail-card__meta > div {
+    grid-template-columns: 1fr;
+    gap: 1px;
+  }
+}
