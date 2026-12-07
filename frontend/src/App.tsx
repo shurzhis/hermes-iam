@@ -1,5 +1,7 @@
 import { useCallback, useState } from 'react'
+import BannedIpsPanel from './components/BannedIpsPanel'
 import ChatConsole from './components/ChatConsole'
+import LoginPortal from './components/LoginPortal'
 import MatrixRain from './components/MatrixRain'
 import RadarPanel from './components/RadarPanel'
 import './App.css'
@@ -23,9 +25,18 @@ import './App.css'
  */
 function App() {
   const [token, setToken] = useState<string | null>(null)
+  /** Ruta activa; /login monta el portal SSO, el resto es la consola. */
+  const [path, setPath] = useState<string>(() => window.location.pathname)
 
   const handleLoginSuccess = useCallback((jwt: string) => {
     setToken(jwt)
+  }, [])
+
+  /** Éxito del SSO: guarda el JWT en memoria y vuelve a la consola (/). */
+  const handleSsoAuthenticated = useCallback((jwt: string) => {
+    setToken(jwt)
+    window.history.pushState({}, '', '/')
+    setPath('/')
   }, [])
 
   const handleLogout = useCallback(() => {
@@ -36,6 +47,16 @@ function App() {
   const handleTokenExpired = useCallback(() => {
     setToken(null)
   }, [])
+
+  /** /login → portal SSO; el resto de rutas mantiene la consola Hermes. */
+  if (path === '/login') {
+    return (
+      <div className="app">
+        <MatrixRain />
+        <LoginPortal onAuthenticated={handleSsoAuthenticated} />
+      </div>
+    )
+  }
 
   return (
     <div className="app">
@@ -48,6 +69,7 @@ function App() {
         />
         <RadarPanel token={token} onTokenExpired={handleTokenExpired} />
       </div>
+      <BannedIpsPanel />
     </div>
   )
 }

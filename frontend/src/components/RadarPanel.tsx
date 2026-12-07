@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from 'react'
 import { HermesApiError, hermesApi, toApiErrorMessage } from '../api/client'
 import type { TelemetryItem } from '../api/types'
 import { decisionClass, formatStamp, riskClass, riskLabel } from '../utils/severity'
+import HermesAvatar from './HermesAvatar'
 import RemediationBlock from './RemediationBlock'
 
 /**
@@ -62,6 +63,8 @@ export default function RadarPanel({ token, onTokenExpired }: RadarPanelProps) {
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   /** Incidente con la fila de detalles expandida (null = ninguno). */
   const [expandedId, setExpandedId] = useState<number | null>(null)
+  /** Visualización activa: avatar ASCII o pantalla de radar clásica. */
+  const [view, setView] = useState<'avatar' | 'radar'>('radar')
 
   // Derivados en render (sin setState síncrono en el efecto): sin JWT la
   // vista muestra "sin sesión" y descarta telemetría de sesiones previas.
@@ -115,11 +118,55 @@ export default function RadarPanel({ token, onTokenExpired }: RadarPanelProps) {
   }, [token, onTokenExpired])
 
   const attackItems = visibleItems.filter((item) => item.attack_detected).slice(0, MAX_BLIPS)
+  // El avatar reacciona al riesgo agregado y "habla" mientras hay ataques.
+  const riskScore = visibleItems.reduce((max, item) => Math.max(max, item.risk_score), 0)
+  const isSpeaking = attackItems.length > 0
 
   return (
     <section className="panel panel--radar" aria-label="Radar de telemetría de Hermes">
       <header className="panel__header">
         <h1>HERMES RADAR</h1>
+        <button
+          type="button"
+          className="view-toggle"
+          aria-pressed={view === 'avatar'}
+          aria-label={view === 'avatar' ? 'Mostrar radar clásico' : 'Mostrar avatar ASCII'}
+          onClick={() => setView((current) => (current === 'avatar' ? 'radar' : 'avatar'))}
+          style={{
+            marginLeft: 'auto',
+            alignSelf: 'center',
+            fontFamily: 'inherit',
+            fontSize: '0.7rem',
+            letterSpacing: '0.06em',
+            color: 'var(--hermes-green, #9dffb8)',
+            background: 'rgba(0, 255, 65, 0.06)',
+            border: '1px solid rgba(0, 255, 65, 0.35)',
+            borderRadius: '4px',
+            padding: '0.25rem 0.55rem',
+            cursor: 'pointer',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          [ vista:{' '}
+          <span
+            style={{
+              color: view === 'avatar' ? '#00ff41' : 'inherit',
+              fontWeight: view === 'avatar' ? 700 : 400,
+            }}
+          >
+            avatar
+          </span>
+          {' | '}
+          <span
+            style={{
+              color: view === 'radar' ? '#00ff41' : 'inherit',
+              fontWeight: view === 'radar' ? 700 : 400,
+            }}
+          >
+            radar
+          </span>{' '}
+          ]
+        </button>
         <p className="panel__sub">
           <span className={`status-dot status-dot--${status}`} aria-hidden="true" />
           {STATUS_LABELS[status]}
@@ -128,19 +175,23 @@ export default function RadarPanel({ token, onTokenExpired }: RadarPanelProps) {
       </header>
 
       <div className="panel__body">
-        <div className="radar-screen" aria-hidden="true">
-          <span className="radar-screen__ring" />
-          <span className="radar-screen__ring radar-screen__ring--inner" />
-          <span className="radar-screen__cross" />
-          <span className="radar-screen__sweep" />
-          {attackItems.map((item) => (
-            <span
-              key={item.id}
-              className={`radar-screen__blip radar-screen__blip--${riskLabel(item.risk_score)}`}
-              style={blipPosition(item.id)}
-            />
-          ))}
-        </div>
+        {view === 'avatar' ? (
+          <HermesAvatar isSpeaking={isSpeaking} riskScore={riskScore} />
+        ) : (
+          <div className="radar-screen" aria-hidden="true">
+            <span className="radar-screen__ring" />
+            <span className="radar-screen__ring radar-screen__ring--inner" />
+            <span className="radar-screen__cross" />
+            <span className="radar-screen__sweep" />
+            {attackItems.map((item) => (
+              <span
+                key={item.id}
+                className={`radar-screen__blip radar-screen__blip--${riskLabel(item.risk_score)}`}
+                style={blipPosition(item.id)}
+              />
+            ))}
+          </div>
+        )}
 
         {message !== null && (
           <p className="alert alert--error" role="alert">

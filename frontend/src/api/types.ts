@@ -140,6 +140,8 @@ export interface TelemetryResponse {
 export interface ChatPayload {
   message: string
   simulated?: boolean
+  /** Últimos turnos normalizados para dar contexto al copiloto. */
+  history?: Array<{ role: string; content: string }>
 }
 
 /**

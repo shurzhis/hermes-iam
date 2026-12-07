@@ -9,6 +9,7 @@ from langgraph.graph import END, START, StateGraph
 from hermes_engine.auditors.chat_copilot import build_spoken_reply
 from hermes_engine.nodes import (
     IAMState,
+    ad_audit_node,
     api_audit_node,
     chat_copilot_node,
     cloud_audit_node,
@@ -19,6 +20,7 @@ from hermes_engine.nodes import (
     llm_analysis_node,
     login_context_node,
     persist_result_node,
+    url_audit_node,
 )
 
 _SUPPORTED_EVENTS = {
@@ -28,13 +30,20 @@ _SUPPORTED_EVENTS = {
     "API_AUDIT",
     "CLOUD_AUDIT",
     "LINUX_AUDIT",
+    "AD_AUDIT",
+    "URL_AUDIT",
     "CHAT_COPILOT",
 }
 _EVENT_ALIASES = {
+    "AUDIT_AD": "AD_AUDIT",
+    "ACTIVE_DIRECTORY": "AD_AUDIT",
+    "ACTIVE_DIRECTORY_AUDIT": "AD_AUDIT",
     "AUDIT_API": "API_AUDIT",
     "API_ENDPOINT_AUDIT": "API_AUDIT",
     "ENDPOINT_AUDIT": "API_AUDIT",
     "AUDIT_CODE": "CODE_AUDIT",
+    "AUDIT_URL": "URL_AUDIT",
+    "URL": "URL_AUDIT",
     "COPILOT": "CHAT_COPILOT",
     "CHAT": "CHAT_COPILOT",
 }
@@ -51,6 +60,10 @@ def _route_event(state: IAMState) -> str:
         return "cloud_audit"
     if state["event_type"] == "LINUX_AUDIT":
         return "linux_audit"
+    if state["event_type"] == "AD_AUDIT":
+        return "ad_audit"
+    if state["event_type"] == "URL_AUDIT":
+        return "url_audit"
     if state["event_type"] == "CHAT_COPILOT":
         return "chat_copilot"
     return "code_audit"
@@ -68,6 +81,8 @@ def _build_graph():
     builder.add_node("api_audit", api_audit_node)
     builder.add_node("cloud_audit", cloud_audit_node)
     builder.add_node("linux_audit", linux_audit_node)
+    builder.add_node("ad_audit", ad_audit_node)
+    builder.add_node("url_audit", url_audit_node)
     builder.add_node("chat_copilot", chat_copilot_node)
     builder.add_node("fast_login", fast_login_node)
     builder.add_node("llm_analysis", llm_analysis_node)
@@ -83,6 +98,8 @@ def _build_graph():
             "api_audit": "api_audit",
             "cloud_audit": "cloud_audit",
             "linux_audit": "linux_audit",
+            "ad_audit": "ad_audit",
+            "url_audit": "url_audit",
             "chat_copilot": "chat_copilot",
         },
     )
@@ -96,6 +113,8 @@ def _build_graph():
     builder.add_edge("api_audit", "persist_result")
     builder.add_edge("cloud_audit", "persist_result")
     builder.add_edge("linux_audit", "persist_result")
+    builder.add_edge("ad_audit", "persist_result")
+    builder.add_edge("url_audit", "persist_result")
     builder.add_edge("chat_copilot", "persist_result")
     builder.add_edge("fast_login", "persist_result")
     builder.add_edge("llm_analysis", "persist_result")

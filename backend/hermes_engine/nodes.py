@@ -18,22 +18,21 @@ from pydantic import BaseModel, Field
 from hermes_engine.auditors.active_directory import audit_active_directory
 from hermes_engine.auditors.api_endpoint import audit_api_endpoint
 from hermes_engine.auditors.chat_copilot import (
+    WEAK_PASSWORD_ATTACK_TYPE,
+    WEAK_PASSWORD_RISK_SCORE,
     build_spoken_reply,
+    enforce_weak_password_policy,
     execute_copilot_plan,
     message_from_payload,
+    run_code_audit,
+    run_url_audit,
     safe_copilot_plan,
     sanitize_copilot_payload,
 )
 from hermes_engine.auditors.cloud_cli import audit_cloud
-from hermes_engine.auditors.code_jwt import (
-    audit_code,
-    build_code_owasp_enrichment,
-    build_code_remediation,
-)
 from hermes_engine.auditors.linux_ssh import audit_linux
 from hermes_engine.behavior import build_behavior_vector
 from hermes_engine.mcp_tools.notifier import notify_developers_attack
-from hermes_engine.owasp import search_owasp_context
 from iam.models import SecurityFinding, TelemetryLog, User
 
 logger = logging.getLogger(__name__)
@@ -76,6 +75,8 @@ class LLMAssessment(BaseModel):
 def _with_spoken_reply(result: Mapping[str, Any]) -> IAMState:
     """Añade el octavo campo sin modificar ninguno de los siete originales."""
     data = dict(result)
+    if str(data.get("spoken_reply") or "").strip():
+        return data
     data["spoken_reply"] = build_spoken_reply(
         decision=str(data.get("decision") or "REQUIRE_MFA"),
         risk_score=data.get("risk_score", 50.0),
@@ -272,6 +273,13 @@ def _apply_guardrails(state: IAMState, assessment: LLMAssessment) -> LLMAssessme
             attack_detected=True,
             attack_type=data.get("attack_type") or "UNKNOWN_USER",
         )
+    elif data.get("attack_type") == WEAK_PASSWORD_ATTACK_TYPE:
+        risk_score = max(WEAK_PASSWORD_RISK_SCORE, float(data["risk_score"]))
+        data.update(
+            decision="BLOCK_AND_REVOKE" if risk_score >= 90.0 else "REQUIRE_MFA",
+            risk_score=risk_score,
+            attack_detected=True,
+        )
     else:
         risk_score = float(data["risk_score"])
         if risk_score >= 70.0:
@@ -306,6 +314,11 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
             base_url=os.environ["LLM_BASE_URL"],
             api_key=os.environ["LLM_API_KEY"],
             model=os.environ["LLM_MODEL"],
+            default_headers={
+                "x-opencode-session": os.getenv(
+                    "LLM_SESSION_ID", "hermes-iam-session"
+                )
+            },
             temperature=0.0,
             timeout=20.0,
             max_retries=1,
@@ -350,82 +363,45 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
     )
 
 
-_AUDIT_SEVERITY_RISK = {
-    "CRITICAL": 100.0,
-    "HIGH": 80.0,
-    "MEDIUM": 50.0,
-    "LOW": 20.0,
-}
-
-
 async def code_audit_node(state: IAMState) -> IAMState:
-    payload = state["payload"]
+    """Evalúa código con Semgrep/JWT y el modelo especializado del copiloto."""
+    payload = dict(state["payload"])
     raw_content = (
         payload.get("code_snippet")
         or payload.get("snippet")
+        or payload.get("code")
+        or payload.get("source_code")
         or payload.get("token")
         or payload.get("url")
+        or message_from_payload(payload)
         or ""
     )
-    findings = await audit_code(str(raw_content))
-    if not findings:
-        return _with_spoken_reply({
-            "user": None,
-            "behavior_anomaly": False,
-            "decision": "ALLOW",
-            "risk_score": 0.0,
-            "attack_detected": False,
-            "attack_type": None,
-            "ai_diagnosis": (
-                "No se recibió contenido para auditar."
-                if not str(raw_content).strip()
-                else "No se detectaron vulnerabilidades en el contenido auditado."
-            ),
-            "remediation": None,
-            "alert_dispatched": False,
-        })
-
-    ranked = sorted(
-        findings,
-        key=lambda item: _AUDIT_SEVERITY_RISK[item["severity"]],
-        reverse=True,
-    )
-    risk_score = max(_AUDIT_SEVERITY_RISK[item["severity"]] for item in ranked)
-    decision: Decision = (
-        "BLOCK_AND_REVOKE"
-        if risk_score >= 70.0
-        else "REQUIRE_MFA"
-        if risk_score >= 35.0
-        else "ALLOW"
-    )
-    owasp_diagnosis_suffix, owasp_guidance = await build_code_owasp_enrichment(
-        ranked[0],
-        search_context=search_owasp_context,
-    )
-    diagnosis_items = [
-        f"[{item['severity']}] {item['attack_type']}: {item['message']}"
-        + (f" (línea {item['line']})" if item["line"] else "")
-        for item in ranked[:10]
-    ]
-    if len(ranked) > 10:
-        diagnosis_items.append(f"y {len(ranked) - 10} hallazgos adicionales")
+    payload["code_snippet"] = str(raw_content)
+    result = enforce_weak_password_policy(await run_code_audit(payload), payload)
     return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
-        "decision": decision,
-        "risk_score": risk_score,
-        "attack_detected": True,
-        "attack_type": ranked[0]["attack_type"],
-        "ai_diagnosis": "; ".join(diagnosis_items) + owasp_diagnosis_suffix,
-        "remediation": build_code_remediation(ranked)
-        + (f"\n\n{owasp_guidance}" if owasp_guidance else ""),
-        "alert_dispatched": False,
+        **result,
+    })
+
+
+async def url_audit_node(state: IAMState) -> IAMState:
+    """Evalúa una URL mediante lectura pasiva y delega la persistencia común."""
+    result = enforce_weak_password_policy(
+        await run_url_audit(state["payload"]), state["payload"]
+    )
+    return _with_spoken_reply({
+        "user": None,
+        "behavior_anomaly": False,
+        **result,
     })
 
 
 async def ad_audit_node(state: IAMState) -> IAMState:
     """Evalúa Active Directory y delega persistencia/alertas al nodo común."""
-    result = await audit_active_directory(state["payload"])
+    result = enforce_weak_password_policy(
+        await audit_active_directory(state["payload"]), state["payload"]
+    )
     return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
@@ -435,7 +411,9 @@ async def ad_audit_node(state: IAMState) -> IAMState:
 
 async def api_audit_node(state: IAMState) -> IAMState:
     """Evalúa endpoints/backend y delega persistencia/alertas al nodo común."""
-    result = await audit_api_endpoint(state["payload"])
+    result = enforce_weak_password_policy(
+        await audit_api_endpoint(state["payload"]), state["payload"]
+    )
     return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
@@ -445,7 +423,9 @@ async def api_audit_node(state: IAMState) -> IAMState:
 
 async def cloud_audit_node(state: IAMState) -> IAMState:
     """Evalúa JSON CLI multi-cloud y delega persistencia/alertas al nodo común."""
-    result = await audit_cloud(state["payload"])
+    result = enforce_weak_password_policy(
+        await audit_cloud(state["payload"]), state["payload"]
+    )
     return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
@@ -455,7 +435,9 @@ async def cloud_audit_node(state: IAMState) -> IAMState:
 
 async def linux_audit_node(state: IAMState) -> IAMState:
     """Evalúa Linux y delega persistencia/alertas al nodo común."""
-    result = await audit_linux(state["payload"])
+    result = enforce_weak_password_policy(
+        await audit_linux(state["payload"]), state["payload"]
+    )
     return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,
@@ -467,7 +449,9 @@ async def chat_copilot_node(state: IAMState) -> IAMState:
     """Clasifica el mensaje, ejecuta una herramienta permitida y redacta telemetría segura."""
     original_payload = state["payload"]
     plan = safe_copilot_plan(message_from_payload(original_payload), original_payload)
-    result = await execute_copilot_plan(plan)
+    result = enforce_weak_password_policy(
+        await execute_copilot_plan(plan), original_payload
+    )
     safe_payload = sanitize_copilot_payload(original_payload)
     safe_payload["copilot_intent"] = str(plan.get("intent") or "CLARIFY")
     parameters = plan.get("parameters")
@@ -564,12 +548,15 @@ async def persist_result_node(state: IAMState) -> IAMState:
 
     return {
         "alert_dispatched": alert_dispatched,
-        "spoken_reply": build_spoken_reply(
-            decision=decision,
-            risk_score=risk_score,
-            attack_detected=attack_detected,
-            attack_type=attack_type,
-            remediation=remediation,
+        "spoken_reply": str(
+            state.get("spoken_reply")
+            or build_spoken_reply(
+                decision=decision,
+                risk_score=risk_score,
+                attack_detected=attack_detected,
+                attack_type=attack_type,
+                remediation=remediation,
+            )
         ),
     }
 
@@ -588,4 +575,5 @@ __all__ = [
     "llm_analysis_node",
     "login_context_node",
     "persist_result_node",
+    "url_audit_node",
 ]

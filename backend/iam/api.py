@@ -23,6 +23,9 @@ Montada en la raíz de ``core.urls``. Endpoints:
 - POST /threat-intel/sync    — indexa las últimas 30 vulnerabilidades
                               explotadas del catálogo CISA KEV en la base
                               de conocimiento pgvector (idempotente).
+- POST /remediate            — ejecuta una remediación confirmada vía
+                              ``hermes_engine.remediator.apply_remediation``
+                              y persiste el resultado en telemetría.
 
 
 Las respuestas de chat, las auditorías y el señuelo exponen siempre
@@ -37,8 +40,26 @@ importa el motor de forma perezosa y degrada a un fallback heurístico si no
 está disponible: el arranque del servidor nunca se bloquea.
 """
 
-from ninja import NinjaAPI
+import asyncio
+import hashlib
+import inspect
 
+from django.http import HttpResponse
+from ninja import File, NinjaAPI, Schema, UploadedFile
+from ninja.errors import HttpError
+
+from iam.models import SecurityFinding, TelemetryLog
+from iam.notifier import coords_for_location, notify_developer
+from iam.pdf_report import generate_pdf_report
+from iam.phishing import (
+    RISK_CLEAN,
+    RISK_DANGEROUS,
+    RISK_POSSIBLE,
+    RISK_SUSPICIOUS,
+    analyze_email_phishing,
+    check_hash_virustotal,
+    scan_gmail_inbox,
+)
 from iam.routers import audit_ad as audit_ad_router
 from iam.routers import audit_api as audit_api_router
 from iam.routers import audit_cloud as audit_cloud_router
@@ -47,9 +68,51 @@ from iam.routers import audit_linux as audit_linux_router
 from iam.routers import auth as auth_router
 from iam.routers import chat as chat_router
 from iam.routers import honeypot as honeypot_router
+from iam.routers import security as security_router
 from iam.routers import telemetry as telemetry_router
 from iam.routers import threat_intel as threat_intel_router
 from iam.routers import voice as voice_router
+from iam.schemas import RemediationIn, RemediationOut
+from iam.utils import get_client_ip
+
+
+def apply_remediation(target_type: str, params: dict):
+    """Importa perezosamente ``hermes_engine.remediator.apply_remediation``.
+
+    El motor puede no estar disponible al arrancar: el import diferido evita
+    bloquear el servidor y, además, permite sustituir esta función en pruebas.
+    """
+    from hermes_engine.remediator import apply_remediation as _apply_remediation
+
+    return _apply_remediation(target_type, params)
+
+
+PDF_FILENAME = "hermes-iam-report.pdf"
+
+
+class ReportPdfIn(Schema):
+    """Cuerpo de POST /report/pdf.
+
+    Permite generar el informe a partir de los datos de un hallazgo (sea o no
+    persistido): objetivo, ``risk_score`` sobre 100, decisión, diagnóstico IA,
+    remediación y referencias OWASP/CISA KEV opcionales.
+    """
+
+    objective: str = "Reporte de seguridad de identidades"
+    risk_score: float = 0.0
+    decision: str = "ALLOW"
+    ai_diagnosis: str = ""
+    remediation: str | None = None
+    owasp_references: list[str] | None = None
+    cisa_kev_references: list[str] | None = None
+
+
+def _pdf_http_response(pdf_bytes: bytes) -> HttpResponse:
+    """Envuelve el PDF en una respuesta de descarga con nombre fijo."""
+    response = HttpResponse(pdf_bytes, content_type="application/pdf")
+    response["Content-Disposition"] = f'attachment; filename="{PDF_FILENAME}"'
+    return response
+
 
 api = NinjaAPI(
     title="Hermes IAM API",
@@ -67,6 +130,7 @@ api = NinjaAPI(
 # /threat-intel/sync.
 api.add_router("", auth_router.router)
 api.add_router("", honeypot_router.router)
+api.add_router("", security_router.router)
 api.add_router("", telemetry_router.router)
 api.add_router("", audit_api_router.router)
 api.add_router("", audit_ad_router.router)
@@ -77,4 +141,374 @@ api.add_router("", chat_router.router)
 api.add_router("", voice_router.router)
 api.add_router("", threat_intel_router.router)
 
-__all__ = ["api"]
+
+# ---------------------------------------------------------------------------
+# Phishing (MITRE ATT&CK T1566 / T1204)
+# ---------------------------------------------------------------------------
+
+MITRE_PHISHING = "T1566"
+MITRE_USER_EXECUTION = "T1204"
+
+
+class PhishingAnalyzeIn(Schema):
+    """Cuerpo de POST /security/phishing/analyze."""
+
+    sender: str
+    subject: str
+    body: str
+    reply_to: str = ""
+
+
+def _verdict_from_risk(risk_score: int) -> str:
+    """Traduce una puntuación de riesgo a un dictamen legible."""
+    if risk_score >= 80:
+        return RISK_DANGEROUS
+    if risk_score >= 50:
+        return RISK_POSSIBLE
+    if risk_score > 0:
+        return RISK_SUSPICIOUS
+    return RISK_CLEAN
+
+
+def _phishing_severity(risk_score: int) -> str:
+    """Mapea el riesgo de phishing a la severidad de ``SecurityFinding``."""
+    if risk_score >= 80:
+        return SecurityFinding.Severity.CRITICAL
+    if risk_score >= 50:
+        return SecurityFinding.Severity.HIGH
+    if risk_score > 0:
+        return SecurityFinding.Severity.MEDIUM
+    return SecurityFinding.Severity.LOW
+
+
+def _phishing_decision(risk_score: int) -> str:
+    """Mapea el riesgo de phishing a la decisión de ``TelemetryLog``."""
+    if risk_score >= 80:
+        return TelemetryLog.Decision.BLOCK_AND_REVOKE
+    if risk_score >= 50:
+        return TelemetryLog.Decision.REQUIRE_MFA
+    return TelemetryLog.Decision.ALLOW
+
+
+def _phishing_spoken_reply(
+    context: str, verdict: str, risk_score: int, findings_count: int
+) -> str:
+    """Construye la respuesta hablada determinista para la consola de voz."""
+    if risk_score <= 0 or verdict == RISK_CLEAN:
+        return f"{context}: sin riesgo detectado."
+    return (
+        f"{context}: dictamen {verdict} con riesgo {risk_score} sobre 100 "
+        f"y {findings_count} hallazgo(s). No abra enlaces ni adjuntos."
+    )
+
+
+async def _record_phishing(
+    request,
+    *,
+    event_type: str,
+    attack_type: str,
+    risk_score: int,
+    ai_diagnosis: str,
+    remediation: str | None,
+    payload: dict,
+):
+    """Persiste la telemetría del análisis y el hallazgo si hay riesgo."""
+    source_ip = get_client_ip(request)
+    telemetry = await TelemetryLog.objects.acreate(
+        event_type=event_type,
+        payload=payload,
+        source_ip=source_ip,
+        user_agent=request.META.get("HTTP_USER_AGENT", "")[:512],
+        risk_score=float(risk_score),
+        decision=_phishing_decision(risk_score),
+        attack_detected=risk_score > 0,
+    )
+
+    finding = None
+    if risk_score > 0:
+        finding = await SecurityFinding.objects.acreate(
+            telemetry_log=telemetry,
+            event_type=event_type,
+            attack_type=attack_type,
+            severity=_phishing_severity(risk_score),
+            risk_score=float(risk_score),
+            ai_diagnosis=ai_diagnosis,
+            remediation=remediation,
+            source_ip=source_ip,
+            alert_dispatched=True,
+        )
+    return telemetry, finding
+
+
+@api.post("/remediate", response=RemediationOut, tags=["remediation"])
+async def remediate(request, payload: RemediationIn) -> RemediationOut:
+    """Ejecuta una remediación solo si ``confirm`` es ``True``.
+
+    La acción se delega a ``apply_remediation`` (import perezoso para no
+    bloquear el arranque si el motor no está disponible). El resultado se
+    persiste en ``TelemetryLog`` y se devuelve tal cual al cliente.
+    """
+    if payload.confirm is not True:
+        raise HttpError(
+            400,
+            "confirm debe ser true para ejecutar una remediación.",
+        )
+
+    result = apply_remediation(payload.target_type, payload.params)
+    if inspect.isawaitable(result):
+        result = await result
+
+    if isinstance(result, dict):
+        data = result
+    else:
+        data = {
+            "status": str(getattr(result, "status", "ok")),
+            "command_executed": str(getattr(result, "command_executed", "")),
+            "details": str(getattr(result, "details", "")),
+            "spoken_reply": str(
+                getattr(result, "spoken_reply", "")
+                or getattr(result, "details", "")
+                or "Remediación ejecutada."
+            ),
+        }
+
+    remediation = RemediationOut(**data)
+
+    await TelemetryLog.objects.acreate(
+        event_type="REMEDIATION",
+        payload={
+            "target_type": payload.target_type,
+            "params": payload.params,
+            "finding_id": payload.finding_id,
+            "status": remediation.status,
+            "command_executed": remediation.command_executed,
+            "details": remediation.details,
+        },
+        user_agent=request.META.get("HTTP_USER_AGENT", "")[:512],
+        decision=TelemetryLog.Decision.ALLOW,
+        attack_detected=False,
+    )
+
+    return remediation
+
+
+@api.post("/report/pdf", tags=["reporting"])
+def report_pdf(request, payload: ReportPdfIn) -> HttpResponse:
+    """Genera y descarga un informe PDF con los datos recibidos."""
+    pdf_bytes = generate_pdf_report(
+        objective=payload.objective,
+        risk_score=payload.risk_score,
+        decision=payload.decision,
+        ai_diagnosis=payload.ai_diagnosis,
+        remediation=payload.remediation,
+        owasp_references=payload.owasp_references,
+        cisa_kev_references=payload.cisa_kev_references,
+    )
+    return _pdf_http_response(pdf_bytes)
+
+
+@api.get("/report/pdf/latest", tags=["reporting"])
+async def report_pdf_latest(request) -> HttpResponse:
+    """Genera y descarga el informe PDF del último ``SecurityFinding``."""
+    finding = (
+        await SecurityFinding.objects.select_related("telemetry_log")
+        .order_by("-timestamp")
+        .afirst()
+    )
+    if finding is None:
+        raise HttpError(404, "No hay hallazgos de seguridad para reportar.")
+
+    decision = finding.severity
+    if finding.telemetry_log is not None:
+        decision = finding.telemetry_log.decision
+
+    pdf_bytes = generate_pdf_report(
+        objective=(
+            f"Hallazgo {finding.attack_type or 'sin clasificar'} "
+            f"({finding.event_type})"
+        ),
+        risk_score=finding.risk_score,
+        decision=decision,
+        ai_diagnosis=finding.ai_diagnosis,
+        remediation=finding.remediation,
+        generated_at=finding.timestamp,
+    )
+    return _pdf_http_response(pdf_bytes)
+
+
+@api.post("/security/phishing/scan-gmail", tags=["phishing"])
+async def phishing_scan_gmail(request) -> dict:
+    """Escanea la bandeja de Gmail por IMAP y persiste los hallazgos.
+
+    Ejecuta ``scan_gmail_inbox`` en un hilo para no bloquear el bucle async,
+    registra telemetría por cada correo analizado y crea un
+    ``SecurityFinding`` (MITRE T1566) cuando el dictamen tiene riesgo.
+    """
+    results = await asyncio.to_thread(scan_gmail_inbox)
+
+    risky = 0
+    max_risk = 0
+    for analysis in results:
+        risk_score = int(analysis.get("risk_score") or 0)
+        verdict = str(analysis.get("verdict") or RISK_CLEAN)
+        max_risk = max(max_risk, risk_score)
+        if risk_score > 0:
+            risky += 1
+
+        await _record_phishing(
+            request,
+            event_type=TelemetryLog.EventType.PHISHING,
+            attack_type=f"{MITRE_PHISHING}_phishing_email",
+            risk_score=risk_score,
+            ai_diagnosis=(
+                f"Análisis de correo {analysis.get('message_uid', '')}: "
+                f"{verdict} ({risk_score}/100)."
+            ),
+            remediation=(
+                "No abrir enlaces ni adjuntos; verificar remitente y "
+                "reportar el correo al equipo de seguridad."
+                if risk_score > 0
+                else None
+            ),
+            payload={
+                "message_uid": analysis.get("message_uid", ""),
+                "sender": analysis.get("sender", ""),
+                "reply_to": analysis.get("reply_to", ""),
+                "subject": analysis.get("subject", ""),
+                "verdict": verdict,
+                "risk_score": risk_score,
+                "findings": analysis.get("findings", []),
+            },
+        )
+
+    spoken_reply = _phishing_spoken_reply(
+        f"Bandeja de Gmail, {len(results)} correo(s) analizado(s)",
+        _verdict_from_risk(max_risk),
+        max_risk,
+        risky,
+    )
+    return {"results": results, "spoken_reply": spoken_reply}
+
+
+@api.post("/security/phishing/analyze", tags=["phishing"])
+async def phishing_analyze(request, payload: PhishingAnalyzeIn) -> dict:
+    """Analiza un correo y persiste telemetría/hallazgo (MITRE T1566)."""
+    result = await asyncio.to_thread(
+        analyze_email_phishing,
+        payload.sender,
+        payload.subject,
+        payload.body,
+        reply_to=payload.reply_to,
+    )
+
+    risk_score = int(result.get("risk_score") or 0)
+    verdict = str(result.get("verdict") or RISK_CLEAN)
+    findings = result.get("findings") or []
+
+    await _record_phishing(
+        request,
+        event_type=TelemetryLog.EventType.PHISHING,
+        attack_type=f"{MITRE_PHISHING}_phishing_email",
+        risk_score=risk_score,
+        ai_diagnosis=(
+            f"Correo de {payload.sender or 'remitente desconocido'}: "
+            f"{verdict} ({risk_score}/100)."
+        ),
+        remediation=(
+            "No abrir enlaces ni adjuntos; verificar remitente y reportar "
+            "el correo al equipo de seguridad."
+            if risk_score > 0
+            else None
+        ),
+        payload={
+            "sender": payload.sender,
+            "reply_to": payload.reply_to,
+            "subject": payload.subject,
+            "verdict": verdict,
+            "risk_score": risk_score,
+            "findings": findings,
+            "notified": result.get("notified", False),
+        },
+    )
+
+    result["spoken_reply"] = _phishing_spoken_reply(
+        f"Correo de {payload.sender or 'remitente desconocido'}",
+        verdict,
+        risk_score,
+        len(findings),
+    )
+    return result
+
+
+@api.post("/security/phishing/scan-file", tags=["phishing"])
+async def phishing_scan_file(
+    request, file: UploadedFile = File(...)
+) -> dict:
+    """Hashea un archivo en memoria y lo evalúa en VirusTotal.
+
+    Calcula el SHA-256 sin tocar disco, aplica ``check_hash_virustotal`` y,
+    si hay riesgo, alerta con ``notify_developer``. Persiste la telemetría y
+    el hallazgo correspondiente (MITRE T1204).
+    """
+    data = file.read()
+    digest = hashlib.sha256(data).hexdigest()
+    filename = file.name or "adjunto"
+
+    dictamen = await asyncio.to_thread(check_hash_virustotal, digest, filename)
+    risk_score = int(dictamen.get("risk_score") or 0)
+    verdict = str(dictamen.get("verdict") or RISK_CLEAN)
+    has_risk = risk_score > 0
+    reasons = dictamen.get("reasons") or []
+
+    notified: dict = {"telegram": False, "gmail": False, "logged": False}
+    if has_risk:
+        alert_subject = f"[PHISHING] {verdict} - {filename}"[:150]
+        alert_message = (
+            f"Archivo: {filename}\n"
+            f"SHA-256: {digest}\n"
+            f"Dictamen: {verdict} (risk_score={risk_score}/100)\n"
+            f"Motivos: {'; '.join(reasons) or 'sin detalle'}"
+        )
+        try:
+            notification = notify_developer(alert_subject, alert_message)
+            if isinstance(notification, dict):
+                notified = notification
+        except Exception:  # notify_developer no debería lanzar.
+            pass
+
+    await _record_phishing(
+        request,
+        event_type=TelemetryLog.EventType.PHISHING,
+        attack_type=f"{MITRE_USER_EXECUTION}_user_execution",
+        risk_score=risk_score,
+        ai_diagnosis=f"Archivo {filename}: {verdict} ({risk_score}/100).",
+        remediation=(
+            "No ejecutar el archivo; aislar el equipo y reportar el hash."
+            if has_risk
+            else None
+        ),
+        payload={
+            "filename": filename,
+            "sha256": digest,
+            "size": len(data),
+            "verdict": verdict,
+            "risk_score": risk_score,
+            "reasons": reasons,
+            "source": dictamen.get("source", ""),
+            "notified": notified,
+        },
+    )
+
+    return {
+        "filename": filename,
+        "sha256": digest,
+        "size": len(data),
+        "dictamen": dictamen,
+        "notified": notified,
+        "spoken_reply": _phishing_spoken_reply(
+            f"Archivo {filename}", verdict, risk_score, len(reasons)
+        ),
+    }
+
+
+__all__ = ["api", "coords_for_location", "get_client_ip"]

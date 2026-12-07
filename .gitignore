@@ -9,3 +9,4 @@ node_modules/
 _legacy_hermes/
 *.sqlite3
 dist/
+opencode.json

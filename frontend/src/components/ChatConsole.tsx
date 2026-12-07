@@ -7,12 +7,17 @@ import {
   hermesApi,
   toApiErrorMessage,
 } from '../api/client'
+import type {
+  PhishingFileScanResponse,
+  PhishingGmailScanResponse,
+} from '../api/client'
 import { mentionsHoneypot, runFallbackAudit } from '../chat/intent'
 import type { ChatEntry, ChatRole, SystemTone } from '../chat/types'
 import { formatClock } from '../utils/severity'
 import { buildSpokenText, useHermesVoice } from '../hooks/useHermesVoice'
 import ApiSelect from './ApiSelect'
 import ChatMessage from './ChatMessage'
+import { EvaluationActionsContext, downloadReportPdf } from './EvaluationView'
 import LoginBar from './LoginBar'
 
 /**
@@ -70,13 +75,174 @@ const JWT_DEMO =
 const CODE_TEMPLATE =
   'audita este fragmento del backend — pega tu código python / java / go / js a continuación:\n\n'
 
+/** Ventana de contexto conversacional que acompaña a POST /chat. */
+const HISTORY_LIMIT = 6
+
+/**
+ * Frases (escritas o dictadas) que disparan la descarga del reporte PDF
+ * sin pasar por POST /chat.
+ */
+const PDF_REPORT_PHRASES = ['reporte en pdf', 'exportar pdf', 'generar pdf'] as const
+
+/** Detecta cualquiera de las órdenes de exportación del reporte PDF. */
+function wantsPdfReport(text: string): boolean {
+  const normalized = text.toLocaleLowerCase('es')
+  return PDF_REPORT_PHRASES.some((phrase) => normalized.includes(phrase))
+}
+
+/** Severidad de un dictamen de phishing (fila roja / ámbar / limpia). */
+type PhishingSeverity = 'danger' | 'warn' | 'ok' | 'neutral'
+
+const PHISHING_SEVERITY_ORDER: Record<PhishingSeverity, number> = {
+  neutral: 0,
+  ok: 1,
+  warn: 2,
+  danger: 3,
+}
+
+/** Interpreta dictámenes en español/inglés o un score numérico 0-100. */
+function severityFromVerdict(value: unknown): PhishingSeverity {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    if (value >= 70) return 'danger'
+    if (value >= 30) return 'warn'
+    return 'ok'
+  }
+  if (typeof value !== 'string') return 'neutral'
+  const normalized = value.toLocaleLowerCase('es')
+  if (/(peligro|malicios|malware|infect|critical|cr[ií]tic|danger|malicious|high|alto)/.test(normalized)) {
+    return 'danger'
+  }
+  if (/(posible|sospech|suspicious|medium|medio|warn|advert|phish)/.test(normalized)) {
+    return 'warn'
+  }
+  if (/(limpio|clean|safe|seguro|benign|bajo|low|none|ok)/.test(normalized)) return 'ok'
+  return 'neutral'
+}
+
+function maxSeverity(a: PhishingSeverity, b: PhishingSeverity): PhishingSeverity {
+  return PHISHING_SEVERITY_ORDER[b] > PHISHING_SEVERITY_ORDER[a] ? b : a
+}
+
+/** Tono del transcript: rojo (err) para PELIGROSO, ámbar (warn) para posible. */
+function toneForSeverity(severity: PhishingSeverity): SystemTone | undefined {
+  if (severity === 'danger') return 'err'
+  if (severity === 'warn') return 'warn'
+  if (severity === 'ok') return 'ok'
+  return undefined
+}
+
+function verdictLabel(severity: PhishingSeverity, raw: unknown): string {
+  if (severity === 'danger') return 'PELIGROSO'
+  if (severity === 'warn') return 'POSIBLE MALICIOSO'
+  if (severity === 'ok') return 'limpio'
+  return typeof raw === 'string' && raw.trim().length > 0 ? raw : 'sin dictamen'
+}
+
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === 'object'
+    ? (value as Record<string, unknown>)
+    : null
+}
+
+function firstString(
+  source: Record<string, unknown> | null,
+  keys: readonly string[],
+): string | undefined {
+  if (source === null) return undefined
+  for (const key of keys) {
+    const value = source[key]
+    if (typeof value === 'string' && value.trim().length > 0) return value
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  }
+  return undefined
+}
+
+function firstNumber(...values: unknown[]): number | undefined {
+  for (const value of values) {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (typeof value === 'string' && value.trim().length > 0) {
+      const parsed = Number(value)
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  return undefined
+}
+
+/** URL / hash / adjunto como texto, venga como string o como objeto. */
+function indicatorValue(item: unknown): string {
+  if (typeof item === 'string') return item
+  const record = asRecord(item)
+  return (
+    firstString(record, [
+      'value',
+      'url',
+      'hash',
+      'sha256',
+      'name',
+      'filename',
+      'attachment',
+      'indicator',
+    ]) ?? ''
+  )
+}
+
+function indicatorVerdict(item: unknown): unknown {
+  const record = asRecord(item)
+  if (record === null) return undefined
+  return (
+    record.verdict ??
+    record.status ??
+    record.classification ??
+    record.risk_level ??
+    record.risk ??
+    record.severity
+  )
+}
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  const units = ['B', 'KB', 'MB', 'GB'] as const
+  const exponent = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1)
+  const value = bytes / 1024 ** exponent
+  return `${value.toFixed(exponent === 0 ? 0 : 1)} ${units[exponent]}`
+}
+
+
+/** Últimos mensajes de la conversación normalizados para el backend. */
+function buildHistory(
+  entries: ChatEntry[],
+): Array<{ role: 'user' | 'assistant'; content: string }> {
+  return entries
+    .filter((entry) => entry.role === 'operator' || entry.role === 'hermes')
+    .slice(-HISTORY_LIMIT)
+    .map((entry) => ({
+      role: entry.role === 'operator' ? 'user' : 'assistant',
+      content: entry.text,
+    }))
+}
+
+/** Texto legible de la respuesta de POST /remediate para el transcript. */
+function describeRemediateResult(result: unknown): string {
+  if (typeof result === 'string') return result
+  if (result !== null && typeof result === 'object') {
+    const record = result as Record<string, unknown>
+    if (typeof record.output === 'string') return record.output
+    if (typeof record.reply === 'string') return record.reply
+  }
+  try {
+    return JSON.stringify(result, null, 2)
+  } catch {
+    return String(result)
+  }
+}
+
 interface Suggestion {
   id: string
   label: string
   /** Orden que se vuelca al compositor; vacío = acción directa. */
   order?: string
   /** Acción directa en lugar de llenar el compositor. */
-  action?: 'honeypot' | 'api-form'
+  action?: 'honeypot' | 'api-form' | 'scan-gmail' | 'scan-file'
 }
 
 const SUGGESTIONS: readonly Suggestion[] = [
@@ -108,6 +274,8 @@ const SUGGESTIONS: readonly Suggestion[] = [
   },
   { id: 'code', label: 'auditar código backend', order: CODE_TEMPLATE },
   { id: 'api', label: 'auditar api / endpoint', action: 'api-form' },
+  { id: 'gmail', label: '🎣 escanear gmail', action: 'scan-gmail' },
+  { id: 'file', label: '🧬 analizar archivo', action: 'scan-file' },
   { id: 'honeypot', label: '⚡ disparar honeytoken', action: 'honeypot' },
 ]
 
@@ -147,6 +315,10 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
   const nextIdRef = useRef(WELCOME_COUNT)
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
+  /** Selector oculto de "🧬 analizar archivo" (POST /security/phishing/scan-file). */
+  const fileInputRef = useRef<HTMLInputElement | null>(null)
+  /** Última orden auditada: contexto para re-auditar tras un parche. */
+  const lastOrderRef = useRef<string | null>(null)
 
   /**
    * Voz de Hermes: TTS del spoken_reply, Push-to-Talk y modo llamada.
@@ -209,6 +381,163 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
     }
   }
 
+  /** Lee el spoken_reply del escáner por TTS (turno vacío = libera el mic). */
+  function speakSpokenReply(value: unknown): void {
+    const spoken = typeof value === 'string' ? value.trim() : ''
+    voice.speak(spoken.length > 0 ? buildSpokenText(spoken) : '')
+  }
+
+  /** Vuelca cada URL/hash/adjunto como línea con su tono rojo o ámbar. */
+  function appendIndicators(
+    label: string,
+    items: unknown,
+    inherited: PhishingSeverity,
+  ): void {
+    if (!Array.isArray(items)) return
+    for (const item of items) {
+      const value = indicatorValue(item)
+      if (value.length === 0) continue
+      const rawVerdict = indicatorVerdict(item)
+      const explicit = severityFromVerdict(rawVerdict)
+      const severity = explicit === 'neutral' ? inherited : explicit
+      addEntry('system', `   ↳ ${label}: ${value} · ${verdictLabel(severity, rawVerdict)}`, {
+        tone: toneForSeverity(severity),
+      })
+    }
+  }
+
+  /** Pinta el resultado de POST /security/phishing/scan-gmail. */
+  function renderGmailScan(data: PhishingGmailScanResponse): void {
+    const candidates = data.emails ?? data.results ?? data.messages ?? []
+    const emails = Array.isArray(candidates) ? candidates : []
+    const analyzed = firstNumber(data.analyzed, data.count) ?? emails.length
+    addEntry('system', `🎣 gmail · ${analyzed} correo(s) analizado(s)`, { tone: 'ok' })
+    if (emails.length === 0) {
+      addEntry('system', 'el escáner no devolvió correos con indicadores', { tone: 'warn' })
+    }
+    emails.forEach((email, index) => {
+      const record = asRecord(email) ?? {}
+      const subject = firstString(record, ['subject', 'asunto']) ?? '(sin asunto)'
+      const sender =
+        firstString(record, ['from', 'sender', 'remitente']) ?? '(remitente desconocido)'
+      const rawVerdict = firstString(record, [
+        'verdict',
+        'classification',
+        'status',
+        'risk_level',
+        'risk',
+        'severity',
+        'threat_level',
+      ])
+      let severity = severityFromVerdict(rawVerdict)
+      // Sin dictamen explícito del correo: hereda el peor de sus indicadores.
+      if (severity === 'neutral') {
+        for (const list of [record.urls, record.hashes, record.attachments, record.indicators]) {
+          if (!Array.isArray(list)) continue
+          for (const item of list) {
+            severity = maxSeverity(severity, severityFromVerdict(indicatorVerdict(item)))
+          }
+        }
+      }
+      addEntry(
+        'system',
+        `✉ correo ${index + 1} · de: ${sender} · asunto: ${subject} · ${verdictLabel(severity, rawVerdict)}`,
+        { tone: toneForSeverity(severity) },
+      )
+      appendIndicators('URL', record.urls, severity)
+      appendIndicators('hash', record.hashes, severity)
+      appendIndicators('adjunto', record.attachments, severity)
+      appendIndicators('indicador', record.indicators, severity)
+    })
+    speakSpokenReply(data.spoken_reply)
+  }
+
+  /** Pinta el resultado de POST /security/phishing/scan-file. */
+  function renderFileScan(file: File, data: PhishingFileScanResponse): void {
+    const root = asRecord(data) ?? {}
+    addEntry('system', `🧬 archivo · ${file.name} · ${formatBytes(file.size)}`, { tone: 'ok' })
+
+    const sha = firstString(root, ['sha256', 'sha_256', 'hash', 'file_hash', 'sha'])
+    addEntry('system', `SHA-256: ${sha ?? '(no disponible)'}`, {
+      tone: sha !== undefined ? 'ok' : 'warn',
+    })
+
+    const vtRecord =
+      asRecord(root.virustotal) ?? asRecord(root.vt) ?? asRecord(root.report)
+    const vtVerdict =
+      firstString(vtRecord, ['verdict', 'status', 'classification', 'risk_level', 'risk', 'result']) ??
+      firstString(root, ['verdict', 'status', 'detection', 'classification'])
+    const malicious = firstNumber(
+      vtRecord?.malicious,
+      vtRecord?.detections,
+      root.malicious,
+      root.detections,
+    )
+    const total = firstNumber(vtRecord?.total, vtRecord?.engines, root.total, root.engines)
+    let severity = severityFromVerdict(vtVerdict)
+    if (malicious !== undefined && malicious > 0) severity = maxSeverity(severity, 'danger')
+    else if (severity === 'neutral' && malicious === 0) severity = 'ok'
+
+    const detectionText =
+      malicious === undefined
+        ? 'sin datos de motores'
+        : total !== undefined
+          ? `${malicious}/${total} detecciones`
+          : `${malicious} detecciones`
+    addEntry(
+      'system',
+      `VirusTotal: ${verdictLabel(severity, vtVerdict)} · ${detectionText}`,
+      { tone: toneForSeverity(severity) },
+    )
+    speakSpokenReply(data.spoken_reply)
+  }
+
+  /**
+   * POST /security/phishing/scan-gmail: analiza el buzón, pinta cada
+   * correo (rojo PELIGROSO / ámbar POSIBLE MALICIOSO) y locuciona el
+   * spoken_reply devuelto por el motor.
+   */
+  async function scanGmail(): Promise<void> {
+    if (thinking) return
+    addEntry('operator', '🎣 escanear gmail')
+    addEntry('system', 'escaneando Gmail → POST /security/phishing/scan-gmail…', {
+      tone: 'warn',
+    })
+    setThinking(true)
+    try {
+      const data = await hermesApi.scanPhishingGmail({ token })
+      renderGmailScan(data)
+    } catch (cause) {
+      addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+      voice.speak('')
+    } finally {
+      setThinking(false)
+    }
+  }
+
+  /**
+   * POST /security/phishing/scan-file: sube el archivo como FormData,
+   * muestra su SHA-256 y el dictamen de VirusTotal, y locuciona el
+   * spoken_reply.
+   */
+  async function scanFile(file: File): Promise<void> {
+    if (thinking) return
+    addEntry('operator', `🧬 analizar archivo · ${file.name}`)
+    addEntry('system', 'subiendo archivo → POST /security/phishing/scan-file…', {
+      tone: 'warn',
+    })
+    setThinking(true)
+    try {
+      const data = await hermesApi.scanPhishingFile(file, { token })
+      renderFileScan(file, data)
+    } catch (cause) {
+      addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+      voice.speak('')
+    } finally {
+      setThinking(false)
+    }
+  }
+
   /**
    * Enrutamiento local determinista mientras POST /chat no existe:
    * menciona el señuelo → GET directo; si no, detecta jwt/url/código/
@@ -247,16 +576,44 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
   }
 
   /**
+   * Descarga el reporte PDF (POST /report/pdf, con fallback a
+   * GET /report/pdf/latest) y confirma por consola y por TTS.
+   */
+  async function exportReportPdf(): Promise<void> {
+    if (thinking) return
+    setThinking(true)
+    addEntry('system', 'generando reporte → POST /report/pdf…', { tone: 'warn' })
+    try {
+      await downloadReportPdf(token)
+      const message = 'reporte PDF listo: hermes-iam-report.pdf descargado.'
+      addEntry('hermes', message, { eventLabel: 'REPORT_PDF' })
+      voice.speak(buildSpokenText(message))
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause)
+      addEntry('system', message, { tone: 'err' })
+      // Turno sin audio: reactiva el micrófono si la llamada sigue abierta.
+      voice.speak('')
+    } finally {
+      setThinking(false)
+    }
+  }
+
+  /**
    * Un turno del copiloto: POST /chat + render de {reply, evaluation}.
    * Sin línea de operador (la añade quien llama: compositor, mini-selector
    * o reintento de /audit-api).
    */
   async function runChatTurn(text: string): Promise<void> {
+    lastOrderRef.current = text
     setThinking(true)
     try {
       // simulated=true (defecto del backend): las auditorías lanzadas
-      // desde el chat jamás tocan infraestructura real.
-      const data = await hermesApi.chat({ message: text, simulated: true }, { token })
+      // desde el chat jamás tocan infraestructura real. `history` viaja
+      // con los últimos 6 turnos para que el copiloto mantenga contexto.
+      const data = await hermesApi.chat(
+        { message: text, simulated: true, history: buildHistory(entries) },
+        { token },
+      )
       const evaluation = data.evaluation ?? undefined
       const intentLabel =
         typeof data.intent === 'string' && data.intent.length > 0 && data.intent !== 'chat'
@@ -292,7 +649,35 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
   async function sendChatOrder(text: string): Promise<void> {
     if (thinking) return
     addEntry('operator', text)
+    // Atajo de exportación: tanto el compositor como el dictado pasan por
+    // aquí, así que la orden hablada "generar pdf" también descarga.
+    if (wantsPdfReport(text)) {
+      await exportReportPdf()
+      return
+    }
     await runChatTurn(text)
+  }
+
+  /**
+   * Aplica el parche de remediación (POST /remediate · confirm: true),
+   * muestra su salida en la consola y re-audita la última orden.
+   */
+  async function applyPatch(remediation: string): Promise<void> {
+    if (thinking) return
+    addEntry('system', 'aplicando parche → POST /remediate · confirm: true…', { tone: 'warn' })
+    try {
+      const result = await hermesApi.remediate({ remediation, confirm: true }, { token })
+      console.log('[POST /remediate]', result)
+      addEntry('system', `POST /remediate · ${describeRemediateResult(result)}`, { tone: 'ok' })
+    } catch (cause) {
+      addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+      return
+    }
+    const lastOrder = lastOrderRef.current
+    if (lastOrder !== null) {
+      addEntry('system', 'parche aplicado · re-auditando la última orden…', { tone: 'ok' })
+      await sendChatOrder(lastOrder)
+    }
   }
 
   async function handleSend(): Promise<void> {
@@ -386,6 +771,14 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
       setApiFormOpen((open) => !open)
       return
     }
+    if (suggestion.action === 'scan-gmail') {
+      void scanGmail()
+      return
+    }
+    if (suggestion.action === 'scan-file') {
+      fileInputRef.current?.click()
+      return
+    }
     void triggerHoneypot()
   }
 
@@ -441,17 +834,19 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
         />
       </header>
 
-      <div className="transcript" ref={transcriptRef} aria-live="polite">
-        {entries.map((entry) => (
-          <ChatMessage key={entry.id} entry={entry} />
-        ))}
-        {thinking && (
-          <p className="thinking" aria-live="polite">
-            <span className="msg__prompt">hermes&gt;</span> evaluando con el motor…
-            <span className="cursor" aria-hidden="true" />
-          </p>
-        )}
-      </div>
+      <EvaluationActionsContext.Provider value={{ applyPatch, token }}>
+        <div className="transcript" ref={transcriptRef} aria-live="polite">
+          {entries.map((entry) => (
+            <ChatMessage key={entry.id} entry={entry} />
+          ))}
+          {thinking && (
+            <p className="thinking" aria-live="polite">
+              <span className="msg__prompt">hermes&gt;</span> evaluando con el motor…
+              <span className="cursor" aria-hidden="true" />
+            </p>
+          )}
+        </div>
+      </EvaluationActionsContext.Provider>
 
       <footer className="composer-zone">
         <div className="suggestions" role="group" aria-label="Órdenes rápidas de sugerencia">
@@ -466,6 +861,17 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
             </button>
           ))}
         </div>
+        <input
+          ref={fileInputRef}
+          type="file"
+          hidden
+          onChange={(event) => {
+            const file = event.target.files?.[0]
+            // Permite volver a elegir el mismo archivo en un segundo análisis.
+            event.target.value = ''
+            if (file !== undefined) void scanFile(file)
+          }}
+        />
         {apiFormOpen && (
           <ApiSelect
             thinking={thinking}

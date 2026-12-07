@@ -292,6 +292,31 @@ class AuditCloudOut(Schema):
     )
 
 
+class RemediationIn(Schema):
+    """Cuerpo de POST /remediate.
+
+    ``confirm`` debe ser ``True`` para ejecutar la remediación: cualquier
+    otro valor se rechaza con HTTP 400 para evitar acciones destructivas
+    accidentales. ``params`` transporta los argumentos concretos del
+    ``target_type`` y ``finding_id`` permite vincular la acción a un
+    hallazgo existente.
+    """
+
+    target_type: str
+    params: dict
+    confirm: bool = False
+    finding_id: int | None = None
+
+
+class RemediationOut(Schema):
+    """Resultado de POST /remediate tras ejecutar ``apply_remediation``."""
+
+    status: str
+    command_executed: str
+    details: str
+    spoken_reply: str
+
+
 class TelemetryOut(Schema):
     """Un registro de telemetría tal como lo consume el dashboard."""
 
@@ -367,6 +392,21 @@ class ChatOut(Schema):
     )
 
 
+class BannedIPOut(Schema):
+    """IP bloqueada tal como la expone GET /security/banned-ips."""
+
+    ip_address: str
+    country: str
+    city: str
+    isp: str
+    lat: float = 0.0
+    lon: float = 0.0
+    reason: str
+    risk_score: float
+    banned_at: datetime
+    is_active: bool
+
+
 class VoiceTranscribeOut(Schema):
     """Respuesta de POST /voice/transcribe (alias /api/iam/voice/transcribe).
 
@@ -408,11 +448,14 @@ __all__ = [
     "AuditCodeOut",
     "AuditLinuxIn",
     "AuditLinuxOut",
+    "BannedIPOut",
     "ChatEvaluationOut",
     "ChatIn",
     "ChatOut",
     "LoginIn",
     "LoginOut",
+    "RemediationIn",
+    "RemediationOut",
     "TelemetryListOut",
     "TelemetryOut",
     "ThreatIntelSyncOut",

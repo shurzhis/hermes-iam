@@ -44,7 +44,14 @@ SECRET_KEY = os.getenv(
 
 DEBUG = env_bool("DEBUG", default=True)
 
-ALLOWED_HOSTS = ["localhost", "127.0.0.1"]
+ALLOWED_HOSTS = [
+    host.strip()
+    for host in os.getenv(
+        "DJANGO_ALLOWED_HOSTS",
+        "localhost,127.0.0.1,.trycloudflare.com",
+    ).split(",")
+    if host.strip()
+]
 
 # Orígenes CORS permitidos (frontend Vite de desarrollo). El middleware
 # ``core.middleware.HermesCorsMiddleware`` los aplica.

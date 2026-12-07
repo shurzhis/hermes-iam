@@ -58,7 +58,7 @@ from iam.models import SecurityFinding, TelemetryLog, User
 from iam.schemas import ChatEvaluationOut, ChatIn, ChatOut
 from iam.security import decode_access_token
 from iam.spoken import clean_spoken_text, spoken_fallback
-from iam.utils import client_ip
+from iam.utils import get_client_ip, is_ip_banned
 
 logger = logging.getLogger(__name__)
 
@@ -656,7 +656,9 @@ def _compose_reply(
     ),
 )
 async def chat_copilot(request: HttpRequest, data: ChatIn) -> ChatOut:
-    source_ip = client_ip(request)
+    source_ip = get_client_ip(request)
+    if await is_ip_banned(source_ip):
+        raise HttpError(403, "Acceso bloqueado: la IP está en la lista de bloqueo.")
     user_agent = request.headers.get("User-Agent", "")
     user = await _optional_user(request)
     message = data.message.strip()

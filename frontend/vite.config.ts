@@ -4,12 +4,23 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [react()],
   server: {
-    allowedHosts: [".ts.net"],
+    allowedHosts: true,
     proxy: {
       '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
-      '/chat': { target: 'http://127.0.0.1:8000', changeOrigin: true },
-      '/login': { target: 'http://127.0.0.1:8000', changeOrigin: true },
-      '/honeypot': { target: 'http://127.0.0.1:8000', changeOrigin: true },
+      '/chat': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/login': {
+        target: 'http://127.0.0.1:8000',
+        changeOrigin: true,
+        bypass(req) {
+          if (req.headers.accept?.includes('text/html')) return '/index.html'
+        },
+      },
+      '/honeypot': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/remediate': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/report': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/webhooks': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/auth': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
+      '/security': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/telemetry': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/audit-code': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/audit-linux': { target: 'http://127.0.0.1:8000', changeOrigin: true },

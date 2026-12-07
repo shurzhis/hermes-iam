@@ -60,7 +60,10 @@ const ENDPOINTS = {
   auditLinux: '/api/iam/audit-linux',
   auditApi: '/audit-api',
   chat: '/chat',
+  remediate: '/remediate',
   voiceTranscribe: '/voice/transcribe',
+  phishingGmail: '/security/phishing/scan-gmail',
+  phishingFile: '/security/phishing/scan-file',
 } as const
 
 /** Opciones comunes de cada llamada HTTP. */
@@ -119,6 +122,59 @@ function extractDetail(payload: unknown): string | undefined {
 export function toApiErrorMessage(error: unknown): string {
   if (error instanceof HermesApiError) return error.message
   return 'error inesperado al contactar con hermes-iam'
+}
+
+/**
+ * Correo analizado por POST /security/phishing/scan-gmail.
+ * Los indicadores (URLs, hashes, adjuntos) pueden venir como string o
+ * como objeto; la consola normaliza ambas formas.
+ */
+export interface PhishingEmail {
+  subject?: string
+  from?: string
+  sender?: string
+  date?: string
+  verdict?: string
+  classification?: string
+  status?: string
+  risk?: string
+  risk_level?: string
+  urls?: unknown[]
+  hashes?: unknown[]
+  attachments?: unknown[]
+  indicators?: unknown[]
+  [key: string]: unknown
+}
+
+/** Respuesta del escaneo de Gmail (campos opcionales según el motor). */
+export interface PhishingGmailScanResponse {
+  spoken_reply?: string
+  emails?: PhishingEmail[]
+  results?: PhishingEmail[]
+  messages?: PhishingEmail[]
+  analyzed?: number
+  count?: number
+  [key: string]: unknown
+}
+
+/** Respuesta del escaneo de un archivo (SHA-256 + dictamen VirusTotal). */
+export interface PhishingFileScanResponse {
+  spoken_reply?: string
+  sha256?: string
+  sha_256?: string
+  hash?: string
+  file_hash?: string
+  verdict?: string
+  status?: string
+  malicious?: number
+  suspicious?: number
+  total?: number
+  detections?: number
+  engines?: number
+  virustotal?: Record<string, unknown>
+  vt?: Record<string, unknown>
+  report?: Record<string, unknown>
+  [key: string]: unknown
 }
 
 type Method = 'GET' | 'POST'
@@ -252,6 +308,37 @@ export const hermesApi = {
   },
 
   /**
+   * POST /remediate — aplica una remediación confirmada sobre un hallazgo.
+   *
+   * Normaliza el cuerpo antes de enviarlo: `target_type` cae en
+   * "linux_ssh", `params` envuelve la remediación cuando no se detalla y
+   * `finding_id` viaja como `null` si no se indica. Bearer opcional, en
+   * memoria como el resto de llamadas (nunca storage).
+   */
+  remediate(
+    payload: {
+      target_type?: string
+      params?: Record<string, unknown>
+      remediation?: string
+      confirm: boolean
+      finding_id?: number
+    },
+    options: RequestOptions = {},
+  ): Promise<unknown> {
+    return request(
+      'POST',
+      ENDPOINTS.remediate,
+      {
+        target_type: payload.target_type ?? 'linux_ssh',
+        params: payload.params ?? { remediation: payload.remediation ?? '' },
+        confirm: payload.confirm,
+        finding_id: payload.finding_id ?? null,
+      },
+      options,
+    )
+  },
+
+  /**
    * POST /voice/transcribe — audio grabado (MediaRecorder) → texto.
    *
    * multipart/form-data: el blob de audio en `audio` (webm/ogg/m4a según
@@ -270,5 +357,30 @@ export const hermesApi = {
     form.append('audio', blob, `grabacion.${ext}`)
     form.append('language', language)
     return request('POST', ENDPOINTS.voiceTranscribe, form, options)
+  },
+
+  /**
+   * POST /security/phishing/scan-gmail — escanea el buzón de Gmail en
+   * busca de URLs, hashes y adjuntos maliciosos. Devuelve `spoken_reply`
+   * para el TTS y la lista de correos con su dictamen.
+   */
+  scanPhishingGmail(
+    options: RequestOptions = {},
+  ): Promise<PhishingGmailScanResponse> {
+    return request('POST', ENDPOINTS.phishingGmail, {}, options)
+  },
+
+  /**
+   * POST /security/phishing/scan-file — sube un archivo (multipart) y
+   * devuelve su SHA-256 junto al dictamen de VirusTotal y `spoken_reply`.
+   * Con FormData el navegador fija el Content-Type (boundary incluido).
+   */
+  scanPhishingFile(
+    file: File,
+    options: RequestOptions = {},
+  ): Promise<PhishingFileScanResponse> {
+    const form = new FormData()
+    form.append('file', file, file.name)
+    return request('POST', ENDPOINTS.phishingFile, form, options)
   },
 }

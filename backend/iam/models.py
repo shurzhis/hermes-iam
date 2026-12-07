@@ -88,6 +88,7 @@ class TelemetryLog(models.Model):
         CLOUD_AUDIT = 'CLOUD_AUDIT', 'Multi-cloud audit'
         LINUX_AUDIT = 'LINUX_AUDIT', 'Linux audit'
         AD_AUDIT = 'AD_AUDIT', 'Active Directory audit'
+        PHISHING = 'PHISHING', 'Phishing'
 
     class Decision(models.TextChoices):
         """Decisiones de retorno del contrato ``evaluate_iam_event``."""
@@ -267,3 +268,37 @@ class OwaspKnowledgeChunk(models.Model):
 
     def __str__(self) -> str:
         return f"{self.code} {self.title}"
+
+
+class BannedIP(models.Model):
+    """IP bloqueada por el motor, con enriquecimiento geográfico y de red."""
+
+    #: Dirección IP (IPv4/IPv6) bloqueada. Clave natural única.
+    ip_address = models.GenericIPAddressField(unique=True)
+
+    #: País de origen resuelto por geolocalización.
+    country = models.CharField(max_length=100, default='Unknown')
+
+    #: Ciudad de origen resuelta por geolocalización.
+    city = models.CharField(max_length=100, default='Unknown')
+
+    #: Proveedor de servicios de Internet asociado a la IP.
+    isp = models.CharField(max_length=255, default='Unknown')
+
+    #: Motivo del bloqueo (p. ej. ``brute_force``, ``honeypot_hit``).
+    reason = models.TextField(blank=True, default='')
+
+    #: Puntuación de riesgo que motivó el bloqueo (0.0 - 100.0).
+    risk_score = models.FloatField(default=0.0)
+
+    #: Momento en que se registró el bloqueo (se asigna automáticamente).
+    banned_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    #: Si el bloqueo sigue vigente (permite desbloqueos sin perder historial).
+    is_active = models.BooleanField(default=True, db_index=True)
+
+    class Meta:
+        ordering = ['-banned_at']
+
+    def __str__(self) -> str:
+        return f"{self.ip_address} ({self.country}/{self.city}) active={self.is_active}"
