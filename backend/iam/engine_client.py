@@ -342,6 +342,15 @@ async def _persist_fallback(
             attack_detected=result["attack_detected"],
         )
 
+        ai_diagnosis = result["ai_diagnosis"]
+        geolocation = payload.get("geolocation")
+        if isinstance(geolocation, dict) and geolocation:
+            ai_diagnosis = (
+                f"{ai_diagnosis} Origen: {geolocation.get('city', 'Unknown')}, "
+                f"{geolocation.get('country', 'Unknown')} "
+                f"({geolocation.get('isp', 'Unknown')})."
+            ).strip()
+
         if result["attack_detected"] or result["decision"] != DECISION_ALLOW:
             await SecurityFinding.objects.acreate(
                 user=user,
@@ -350,7 +359,7 @@ async def _persist_fallback(
                 attack_type=(result["attack_type"] or "BEHAVIORAL_ANOMALY")[:100],
                 severity=severity_from_risk(result["risk_score"]),
                 risk_score=result["risk_score"],
-                ai_diagnosis=result["ai_diagnosis"],
+                ai_diagnosis=ai_diagnosis,
                 remediation=result["remediation"],
                 source_ip=payload.get("source_ip"),
                 alert_dispatched=False,

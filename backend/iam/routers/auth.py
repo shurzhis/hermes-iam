@@ -209,6 +209,7 @@ async def _waf_block_if_attack(
             "owasp": attack["owasp"],
             "matched_snippet": attack["matched_snippet"],
             "source_ip": source_ip,
+            "geolocation": geo,
         },
         source_ip=source_ip,
         user_agent=request.META.get("HTTP_USER_AGENT", "")[:512],
@@ -237,7 +238,8 @@ async def _waf_block_if_attack(
         risk_score=99.0,
         ai_diagnosis=(
             f"WAF detectó {attack['attack_type']} ({attack['owasp']}) en "
-            f"{channel}: {attack['matched_snippet']!r}."
+            f"{channel}: {attack['matched_snippet']!r}. "
+            f"Geolocalización: {geo['country']}/{geo['city']} ({geo['isp']})."
         ),
         remediation=(
             "Mantener la IP bloqueada, revisar los logs del WAF y rotar "
@@ -644,6 +646,10 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
     if password_ok:
         await _seed_behavior_baseline(user, source_ip, user_agent)
 
+    # Geolocalización del origen: viaja en el payload para que el motor la
+    # incluya en el JSON de alerta (Telegram/Gmail) y en el SecurityFinding.
+    geo = geolocate_ip(source_ip)
+
     payload = {
         "username": credentials.username,
         "user_id": user.pk if user else None,
@@ -653,6 +659,7 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
         "recent_failures": await _recent_login_failures(credentials.username, source_ip),
         "source_ip": source_ip,
         "user_agent": user_agent,
+        "geolocation": geo,
         "timestamp": timezone.now().isoformat(),
     }
     result = await evaluate_iam_event_safe(EVENT_LOGIN, payload)
@@ -703,7 +710,9 @@ async def login(request: HttpRequest, credentials: LoginIn) -> HttpResponse:
             "Hermes-IAM: Código MFA de acceso",
             (
                 "Tu código de verificación de un solo uso es: "
-                f"{otp_code} (expira en 5 min)."
+                f"{otp_code} (expira en 5 min).\n"
+                f"Origen: {source_ip} · {geo['city']}, {geo['country']} "
+                f"({geo['isp']})"
             ),
         )
         return JsonResponse(

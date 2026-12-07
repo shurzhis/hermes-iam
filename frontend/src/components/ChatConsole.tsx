@@ -820,6 +820,15 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
             >
               {voice.callMode ? '◉ modo llamada' : 'modo llamada'}
             </button>
+            <button
+              type="button"
+              className="btn btn--ghost gmail-btn"
+              disabled={!token}
+              title="Analizar correos no leídos de Gmail por IMAP"
+              onClick={() => setGmailPanelOpen(true)}
+            >
+              📬 escanear Gmail
+            </button>
           </div>
           <button
             type="submit"
