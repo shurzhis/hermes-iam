@@ -209,7 +209,7 @@ interface Suggestion {
   /** Orden que se vuelca al compositor; vacío = acción directa. */
   order?: string
   /** Acción directa en lugar de llenar el compositor. */
-  action?: 'honeypot' | 'api-form' | 'scan-gmail' | 'scan-file'
+  action?: 'honeypot' | 'honeypot-info' | 'api-form' | 'scan-gmail' | 'scan-file'
 }
 
 const SUGGESTIONS: readonly Suggestion[] = [
@@ -244,6 +244,7 @@ const SUGGESTIONS: readonly Suggestion[] = [
   { id: 'gmail', label: '[📧 escanear gmail]', action: 'scan-gmail' },
   { id: 'file', label: '🧬 analizar archivo', action: 'scan-file' },
   { id: 'honeypot', label: '⚡ disparar honeytoken', action: 'honeypot' },
+  { id: 'honeypot-info', label: 'ℹ️ qué es honeytoken', action: 'honeypot-info' },
 ]
 
 function createWelcome(): ChatEntry[] {
@@ -495,7 +496,24 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
         { message: text, simulated: true, history: buildHistory(entries) },
         { token },
       )
-      const evaluation = data.evaluation ?? undefined
+      const baseEvaluation = data.evaluation ?? undefined
+      // Tolerancia HITL: acepta los campos de confirmación dentro de
+      // `evaluation` o en la raíz del turno, y los fusiona para pintar
+      // la tarjeta bajo el parche.
+      const topLevelHitl =
+        data.hitl_required !== undefined ||
+        data.approval_id !== undefined ||
+        data.hitl_prompt !== undefined
+      const evaluation = topLevelHitl
+        ? {
+            ...(baseEvaluation ?? {}),
+            ...(data.hitl_required !== undefined
+              ? { hitl_required: data.hitl_required }
+              : {}),
+            ...(data.approval_id !== undefined ? { approval_id: data.approval_id } : {}),
+            ...(data.hitl_prompt !== undefined ? { hitl_prompt: data.hitl_prompt } : {}),
+          }
+        : baseEvaluation
       const intentLabel =
         typeof data.intent === 'string' && data.intent.length > 0 && data.intent !== 'chat'
           ? `CHAT · ${data.intent}`
@@ -558,6 +576,72 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
     if (lastOrder !== null) {
       addEntry('system', 'parche aplicado · re-auditando la última orden…', { tone: 'ok' })
       await sendChatOrder(lastOrder)
+    }
+  }
+
+  /**
+   * Resuelve la aprobación Human-in-the-Loop de una auditoría Linux:
+   * POST /api/iam/audit-linux/apply-patch {approval_id, approved} con el
+   * Bearer en memoria. Con `approved: true` y `status === "APPLIED"`
+   * vuelca en el transcript la ruta y el contenido completo del recibo
+   * (`receipt_path` / `receipt_content`) del host endurecido.
+   */
+  async function confirmHitl(approvalId: string, approved: boolean): Promise<void> {
+    addEntry(
+      'system',
+      approved
+        ? `confirmando parche SSH · HITL ${approvalId} → POST /api/iam/audit-linux/apply-patch…`
+        : `cancelando parche SSH · HITL ${approvalId} → POST /api/iam/audit-linux/apply-patch…`,
+      { tone: 'warn' },
+    )
+    try {
+      const result = await hermesApi.applyLinuxPatch(
+        { approval_id: approvalId, approved },
+        { token },
+      )
+      const status = typeof result.status === 'string' ? result.status : ''
+
+      if (approved && status === 'APPLIED') {
+        const receiptPath =
+          typeof result.receipt_path === 'string' && result.receipt_path.trim().length > 0
+            ? result.receipt_path
+            : '/tmp/hermes_hardening_ready.txt'
+        const receiptContent =
+          typeof result.receipt_content === 'string' ? result.receipt_content : ''
+        addEntry('system', `STATUS: APPLIED · parche aplicado por SSH`, { tone: 'ok' })
+        addEntry(
+          'system',
+          [
+            `recibo: ${receiptPath}`,
+            '',
+            receiptContent.length > 0
+              ? receiptContent
+              : '(el backend no devolvió receipt_content)',
+          ].join('\n'),
+          { tone: receiptContent.length > 0 ? 'ok' : 'warn' },
+        )
+        voice.speak(buildSpokenText(`parche aplicado. recibo en ${receiptPath}`))
+        return
+      }
+
+      if (!approved) {
+        addEntry(
+          'system',
+          `HITL cancelado · no se aplicó ningún parche${status.length > 0 ? ` (${status})` : ''}`,
+          { tone: 'warn' },
+        )
+        return
+      }
+
+      addEntry(
+        'system',
+        `respuesta HITL sin APPLIED · status: ${status.length > 0 ? status : '(sin status)'}`,
+        { tone: 'warn' },
+      )
+    } catch (cause) {
+      addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+      voice.speak('')
+      throw cause
     }
   }
 
@@ -715,7 +799,7 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
         />
       </header>
 
-      <EvaluationActionsContext.Provider value={{ applyPatch, token }}>
+      <EvaluationActionsContext.Provider value={{ applyPatch, confirmHitl, token }}>
         <div className="transcript" ref={transcriptRef} aria-live="polite">
           {entries.map((entry) => (
             <ChatMessage key={entry.id} entry={entry} />

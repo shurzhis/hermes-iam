@@ -15,6 +15,13 @@ import RemediationBlock from './RemediationBlock'
 export interface EvaluationActions {
   /** Aplica el parche y re-audita; lo provee ChatConsole. */
   applyPatch: (remediation: string) => Promise<void>
+  /**
+   * Resuelve una aprobación Human-in-the-Loop de audit-linux
+   * (POST /api/iam/audit-linux/apply-patch). Lo provee ChatConsole: ahí
+   * se envía `{ approval_id, approved }` con el Bearer y, si la respuesta
+   * es `APPLIED`, se vuelca el recibo completo en el transcript.
+   */
+  confirmHitl: (approvalId: string, approved: boolean) => Promise<void>
   /** JWT en memoria, opcional, para autenticar la descarga del reporte. */
   token?: string | null
 }
@@ -79,6 +86,14 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
   const [applyingPatch, setApplyingPatch] = useState(false)
   const [downloadingPdf, setDownloadingPdf] = useState(false)
   const [pdfError, setPdfError] = useState<string | null>(null)
+  const [hitlBusy, setHitlBusy] = useState(false)
+  const [hitlDone, setHitlDone] = useState(false)
+
+  const approvalId =
+    typeof evaluation.approval_id === 'string' ? evaluation.approval_id.trim() : ''
+  const hitlRequired = evaluation.hitl_required === true && approvalId.length > 0
+  const hitlPrompt =
+    typeof evaluation.hitl_prompt === 'string' ? evaluation.hitl_prompt.trim() : ''
 
   async function handleExportPdf(): Promise<void> {
     if (downloadingPdf) return
@@ -90,6 +105,24 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
       setPdfError(cause instanceof Error ? cause.message : String(cause))
     } finally {
       setDownloadingPdf(false)
+    }
+  }
+
+  /**
+   * Envía la decisión HITL. Si resuelve se deshabilitan ambos botones
+   * (también al cancelar, según el flujo de aprobación); si falla, la
+   * consola ya pintó el error y se permite reintentar.
+   */
+  async function handleHitl(approved: boolean): Promise<void> {
+    if (actions === null || hitlBusy || hitlDone) return
+    setHitlBusy(true)
+    try {
+      await actions.confirmHitl(approvalId, approved)
+      setHitlDone(true)
+    } catch {
+      // Error ya reportado en el transcript por ChatConsole.
+    } finally {
+      setHitlBusy(false)
     }
   }
 
@@ -191,6 +224,48 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
             </button>
           )}
         </div>
+      )}
+      {hitlRequired && (
+        <section className="hitl" aria-label="confirmación human-in-the-loop">
+          <div className="hitl__head">
+            <span className="hitl__tag">human-in-the-loop</span>
+            <span className="hitl__id">approval · {approvalId}</span>
+          </div>
+          <p className="hitl__prompt">
+            {hitlPrompt.length > 0
+              ? hitlPrompt
+              : 'La auditoría Linux requiere tu confirmación explícita para aplicar el parche por SSH.'}
+          </p>
+          <div className="hitl__actions">
+            <button
+              type="button"
+              className="btn btn--primary hitl__approve"
+              onClick={() => {
+                void handleHitl(true)
+              }}
+              disabled={hitlBusy || hitlDone || actions === null}
+              title="aplica el parche por SSH y devuelve el recibo del host"
+            >
+              {hitlBusy ? 'aplicando…' : '✅ Sí, aplicar parche por SSH'}
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost hitl__cancel"
+              onClick={() => {
+                void handleHitl(false)
+              }}
+              disabled={hitlBusy || hitlDone || actions === null}
+              title="cancela la aprobación y descarta el parche pendiente"
+            >
+              ✖ Cancelar
+            </button>
+          </div>
+          {hitlDone && (
+            <p className="hitl__done" role="status">
+              decisión registrada · botones deshabilitados
+            </p>
+          )}
+        </section>
       )}
     </div>
   )

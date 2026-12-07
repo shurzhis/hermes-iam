@@ -39,6 +39,8 @@ import type {
   ChatPayload,
   ChatResponse,
   HermesEvaluation,
+  HitlApplyPatchPayload,
+  HitlApplyPatchResponse,
   LoginPayload,
   LoginResponse,
   MFAVerifyPayload,
@@ -60,6 +62,7 @@ const ENDPOINTS = {
   auditCode: '/api/iam/audit-code',
   auditCloud: '/api/iam/audit-cloud',
   auditLinux: '/api/iam/audit-linux',
+  auditLinuxApplyPatch: '/api/iam/audit-linux/apply-patch',
   auditApi: '/audit-api',
   chat: '/chat',
   remediate: '/remediate',
@@ -293,6 +296,20 @@ export const hermesApi = {
    */
   auditLinux(payload: AuditLinuxPayload, options: RequestOptions = {}): Promise<HermesEvaluation> {
     return request('POST', ENDPOINTS.auditLinux, payload, options)
+  },
+
+  /**
+   * POST /api/iam/audit-linux/apply-patch — confirma (o cancela) la
+   * aprobación Human-in-the-Loop de una auditoría Linux. Envía
+   * `{ approval_id, approved }` con el Bearer en memoria; con
+   * `status === "APPLIED"` devuelve el recibo (`receipt_path` +
+   * `receipt_content`) que la consola vuelca en el transcript.
+   */
+  applyLinuxPatch(
+    payload: HitlApplyPatchPayload,
+    options: RequestOptions = {},
+  ): Promise<HitlApplyPatchResponse> {
+    return request('POST', ENDPOINTS.auditLinuxApplyPatch, payload, options)
   },
 
   /** GET /api/iam/telemetry — incidentes del radar (polling cada 3 s). */

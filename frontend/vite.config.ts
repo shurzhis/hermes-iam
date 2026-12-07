@@ -6,6 +6,7 @@ export default defineConfig({
   server: {
     allowedHosts: true,
     proxy: {
+      // Cubre todo /api/iam/*, incluido POST /api/iam/audit-linux/apply-patch (HITL).
       '/api': { target: 'http://127.0.0.1:8000', changeOrigin: true },
       '/chat': { target: 'http://127.0.0.1:8000', changeOrigin: true, xfwd: true },
       '/login': {

@@ -42,6 +42,17 @@ export interface HermesEvaluation {
    * de voz sintetiza la locución desde `reply`/`ai_diagnosis`.
    */
   spoken_reply?: string | null
+  /**
+   * EXTRA OPCIONAL (Human-in-the-Loop): la auditoría Linux requiere que
+   * el operador confirme por SSH antes de aplicar el parche. Cuando
+   * `hitl_required === true` y llega `approval_id`, la consola pinta una
+   * tarjeta de confirmación bajo el bloque del parche.
+   */
+  hitl_required?: boolean | null
+  /** Identificador de la aprobación pendiente (POST …/apply-patch). */
+  approval_id?: string | null
+  /** Texto de confirmación mostrado al operador en la tarjeta HITL. */
+  hitl_prompt?: string | null
 }
 
 /* ---------- POST /login (LoginIn / LoginOut) ---------- */
@@ -123,6 +134,29 @@ export interface AuditLinuxPayload {
   simulated: boolean
 }
 
+/* ---------- POST /api/iam/audit-linux/apply-patch (HITL) ---------- */
+
+/**
+ * Decisión del operador sobre una aprobación Human-in-the-Loop.
+ * `approved: true` aplica el parche por SSH; `false` lo cancela.
+ */
+export interface HitlApplyPatchPayload {
+  approval_id: string
+  approved: boolean
+}
+
+/**
+ * Respuesta de POST /api/iam/audit-linux/apply-patch.
+ * Con `status === "APPLIED"` el backend devuelve la ruta y el contenido
+ * completo del recibo generado en el host auditado.
+ */
+export interface HitlApplyPatchResponse {
+  status?: string | null
+  receipt_path?: string | null
+  receipt_content?: string | null
+  [key: string]: unknown
+}
+
 /* ---------- GET /api/iam/telemetry (TelemetryListOut) ---------- */
 
 /** TelemetryOut: un evento IAM evaluado por el motor. */
@@ -181,6 +215,14 @@ export interface ChatResponse {
   reply: string
   intent: string
   evaluation: Partial<HermesEvaluation> | null
+  /**
+   * Tolerancia HITL: si el backend expone los campos de confirmación en
+   * la raíz del turno (en lugar de dentro de `evaluation`), la consola
+   * los fusiona con la evaluación antes de renderizar la tarjeta.
+   */
+  hitl_required?: boolean | null
+  approval_id?: string | null
+  hitl_prompt?: string | null
 }
 
 /* ---------- POST /audit-api (sondeo de endpoints HTTP) ---------- */
