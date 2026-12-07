@@ -1179,8 +1179,8 @@ class ThreatIntelSyncTests(TestCase):
         self.assertEqual(second.json()["updated"], 2)
         self.assertEqual(second.json()["skipped"], 1)
         self.assertEqual(
-            await OwaspKnowledgeChunk.objects.exclude(
-                standard__istartswith="OWASP"
+            await OwaspKnowledgeChunk.objects.filter(
+                code__istartswith="CVE-"
             ).acount(),
             2,
         )
