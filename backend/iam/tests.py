@@ -1158,14 +1158,20 @@ class ThreatIntelSyncTests(TestCase):
         self.assertEqual(await TelemetryLog.objects.acount(), 0)
         self.assertEqual(await SecurityFinding.objects.acount(), 0)
 
+    @patch("iam.threat_intel.fetch_nvd_critical_cves", new_callable=AsyncMock)
     @patch("iam.threat_intel.fetch_kev_catalog", new_callable=AsyncMock)
-    async def test_sync_is_idempotent_and_skips_invalid_cves(self, fetch_mock):
+    async def test_sync_is_idempotent_and_skips_invalid_cves(
+        self, fetch_mock, nvd_mock
+    ):
         catalog = self._catalog_copy()
         fetch_mock.return_value = {
             "catalog_version": catalog["catalogVersion"],
             "date_released": catalog["dateReleased"],
             "vulnerabilities": catalog["vulnerabilities"],
         }
+        # NVD no debe tocar la red: sin CVEs adicionales el pool queda
+        # exactamente con los 2 CVEs válidos de CISA KEV del catálogo.
+        nvd_mock.return_value = []
         client = AsyncClient()
         first = await client.post("/threat-intel/sync")
         second = await client.post("/threat-intel/sync")
