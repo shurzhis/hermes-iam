@@ -502,6 +502,12 @@ async def _semgrep_findings(snippet: str) -> list[AuditFinding]:
                 await process.wait()
             logger.warning("Semgrep excedió el tiempo límite; se usarán reglas locales.")
             return []
+        except Exception:
+            # Semgrep es un binario externo: cualquier fallo inesperado (I/O del
+            # directorio temporal, codificación del snippet, etc.) degrada a las
+            # reglas locales en lugar de abortar la auditoría determinista.
+            logger.exception("Semgrep no pudo ejecutarse; se usarán reglas locales.")
+            return []
 
     if process.returncode not in (0, 1):
         logger.warning(
@@ -887,6 +893,10 @@ async def audit_code(
         content = content[7:].strip()
     if content.startswith("eyJ"):
         return _deduplicate(_audit_jwt(content))
+    import re as _re
+    jwt_match = _re.search(r"eyJ[A-Za-z0-9_-]{8,}[.][A-Za-z0-9_-]{4,}[.][A-Za-z0-9_-]*", content)
+    if jwt_match and chr(10) not in content and "import " not in content and "def " not in content:
+        return _deduplicate(_audit_jwt(jwt_match.group(0)))
     if content.startswith(("http://", "https://")):
         return await _audit_url(content, probe_urls)
 

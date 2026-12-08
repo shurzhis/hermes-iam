@@ -21,6 +21,7 @@ from hermes_engine.auditors.chat_copilot import (
     WEAK_PASSWORD_ATTACK_TYPE,
     WEAK_PASSWORD_RISK_SCORE,
     build_spoken_reply,
+    deterministic_code_audit,
     enforce_weak_password_policy,
     execute_copilot_plan,
     message_from_payload,
@@ -335,6 +336,10 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
                 )
             },
             temperature=0.0,
+            # Máximo 12 s por llamada y sin reintentos: si el modelo remoto no
+            # responde, se aplica la política local de _fallback_assessment en
+            # lugar de mantener la petición en espera. Mismo límite que
+            # LLM_TIMEOUT_SECONDS en hermes_engine/auditors/chat_copilot.py.
             timeout=12.0,
             max_retries=0,
         )
@@ -390,7 +395,14 @@ async def llm_analysis_node(state: IAMState) -> IAMState:
 
 
 async def code_audit_node(state: IAMState) -> IAMState:
-    """Evalúa código con Semgrep/JWT y el modelo especializado del copiloto."""
+    """Evalúa código con Semgrep/JWT y el modelo especializado del copiloto.
+
+    ``run_code_audit`` ejecuta siempre el análisis determinista de
+    ``code_jwt`` (``audit_code`` + ``build_code_remediation``) antes de consultar
+    al LLM y lo devuelve intacto si el modelo falla o agota su timeout. Si el
+    copiloto llegara a fallar por cualquier otro motivo, el nodo repite ese
+    análisis y responde con las vulnerabilidades reales y su código parcheado.
+    """
     payload = dict(state["payload"])
     raw_content = (
         payload.get("code_snippet")
@@ -403,7 +415,15 @@ async def code_audit_node(state: IAMState) -> IAMState:
         or ""
     )
     payload["code_snippet"] = str(raw_content)
-    result = enforce_weak_password_policy(await run_code_audit(payload), payload)
+    try:
+        result = enforce_weak_password_policy(await run_code_audit(payload), payload)
+    except Exception:
+        logger.exception(
+            "Falló el copiloto de código; se responde solo con el análisis determinista."
+        )
+        result = enforce_weak_password_policy(
+            await deterministic_code_audit(payload["code_snippet"]), payload,
+        )
     return _with_spoken_reply({
         "user": None,
         "behavior_anomaly": False,

@@ -21,6 +21,11 @@ incompleto. Si el motor no existe, falla, se cuelga o devuelve un resultado
 que no cumple el contrato, se aplica un fallback heurístico determinista que:
 
 - devuelve exactamente las mismas 7 claves;
+- para ``AUDIT_CODE`` / ``CODE_AUDIT`` ejecuta el mismo análisis determinista
+  que el motor (``hermes_engine.auditors.code_jwt``: ``audit_code`` +
+  ``build_code_remediation``), de modo que un timeout del LLM remoto nunca
+  sustituye las vulnerabilidades reales y su código parcheado por el aviso
+  genérico «flujo no implementado»;
 - persiste ``TelemetryLog``/``SecurityFinding`` SOLO cuando el motor no llegó
   a invocarse (el motor real ya persiste en su nodo ``persist_result_node``,
   incluida la revocación vía ``User.is_active`` y el envío de alertas, así
@@ -52,6 +57,8 @@ import importlib
 import logging
 import math
 import os
+import re
+from collections.abc import Mapping
 from typing import Any
 
 from iam.models import SecurityFinding, TelemetryLog, User
@@ -74,6 +81,10 @@ EVENT_AD_AUDIT = "AD_AUDIT"
 # contrato, y el endpoint degrada a su copiloto local determinista.
 EVENT_CHAT_COPILOT = "CHAT_COPILOT"
 
+#: Alias que envían los endpoints de ``iam`` a la auditoría de código; el
+#: motor lo normaliza a ``CODE_AUDIT`` (ver ``hermes_engine/graph.py``).
+EVENT_AUDIT_CODE = "AUDIT_CODE"
+
 #: Claves conversacionales opcionales que el motor puede añadir al contrato
 #: (``reply`` e ``intent``). El contrato exige las 7 claves; estas extras no
 #: son obligatorias, pero si aparecen el copiloto de ``iam`` las aprovecha.
@@ -89,8 +100,53 @@ DECISION_REQUIRE_MFA = "REQUIRE_MFA"
 DECISION_BLOCK_AND_REVOKE = "BLOCK_AND_REVOKE"
 _VALID_DECISIONS = (DECISION_ALLOW, DECISION_REQUIRE_MFA, DECISION_BLOCK_AND_REVOKE)
 
-# Timeout máximo del motor real (incluye llamadas LLM del grafo).
-_EVAL_TIMEOUT_SECONDS = float(os.getenv("HERMES_EVAL_TIMEOUT", "45"))
+# Timeout de cada llamada LLM del grafo. Es el mismo límite que fijan
+# ``hermes_engine/nodes.py`` y ``hermes_engine/auditors/chat_copilot.py``
+# (``ChatOpenAI(timeout=12.0, max_retries=0)``) y el presupuesto total del
+# motor se deriva de él.
+LLM_TIMEOUT_SECONDS = 12.0
+
+# Trabajo determinista que el motor puede acumular alrededor de las llamadas
+# LLM en una sola evaluación: Semgrep (límite de 30 s), persistencia y alertas.
+_ENGINE_DETERMINISTIC_BUDGET_SECONDS = 33.0
+
+# Timeout máximo del motor real. Debe seguir siendo MAYOR que el timeout de
+# una llamada LLM: si coincidieran, ``wait_for`` cancelaría al motor justo
+# cuando su llamada LLM agota los 12 s y se perdería su propio respaldo
+# (más estricto que el de ``iam`` para LOGIN, y con los hallazgos reales de
+# las auditorías). ``HERMES_EVAL_TIMEOUT`` permite ajustarlo por entorno.
+_EVAL_TIMEOUT_SECONDS = float(
+    os.getenv(
+        "HERMES_EVAL_TIMEOUT",
+        str(LLM_TIMEOUT_SECONDS + _ENGINE_DETERMINISTIC_BUDGET_SECONDS),
+    )
+)
+
+# ---------------------------------------------------------------------------
+# Respaldo determinista de la auditoría de código (sin LLM).
+# ---------------------------------------------------------------------------
+#: Eventos de auditoría de código/JWT/URL del contrato.
+_CODE_AUDIT_EVENTS = frozenset({EVENT_CODE_AUDIT, EVENT_AUDIT_CODE})
+#: Claves que transportan el contenido a auditar, en el mismo orden que
+#: ``code_audit_node`` en ``hermes_engine/nodes.py``.
+_CODE_CONTENT_KEYS = (
+    "code_snippet", "code", "snippet", "source_code", "token", "jwt", "url", "contenido",
+)
+#: Riesgo que impone un hallazgo según su severidad (espejo de
+#: ``AUDIT_SEVERITY_RISK`` en ``hermes_engine/auditors/chat_copilot.py``).
+_FINDING_SEVERITY_RISK = {"CRITICAL": 100.0, "HIGH": 80.0, "MEDIUM": 50.0, "LOW": 20.0}
+_SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+#: Máximo de hallazgos enumerados en ``ai_diagnosis``.
+_MAX_LISTED_FINDINGS = 10
+_JWT_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])(eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*)"
+    r"(?![A-Za-z0-9_-])"
+)
+_FENCED_BLOCK_RE = re.compile(r"```[ \t]*[A-Za-z0-9_+.-]*[ \t]*\r?\n?(.*?)```", re.DOTALL)
+_CODE_SYNTAX_RE = re.compile(
+    r"(?i)\b(?:import|from|def|class|const|let|var|function|export|return|"
+    r"eval|exec|subprocess|cursor|jwt)\b"
+)
 
 # Import perezoso con caché: None = aún no probado, False = no disponible,
 # callable = función cargada. Requiere reiniciar el proceso para reintentar
@@ -192,6 +248,139 @@ def _looks_like_cli(user_agent: str) -> bool:
     )
 
 
+def _code_audit_content(payload: Mapping[str, Any]) -> str:
+    """Contenido que el motor auditaría para ``AUDIT_CODE`` (cadena vacía si no hay).
+
+    Sigue el orden de claves de ``code_audit_node``. Un mensaje conversacional
+    (el chat envía el texto completo) puede traer el artefacto dentro: se
+    extrae el JWT o el bloque de código vallado solo cuando el texto no es ya
+    código, para no recortar un archivo legítimo que cite un token.
+    """
+    for key in _CODE_CONTENT_KEYS:
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            content = value.strip()
+            break
+    else:
+        content = str(payload.get("message") or "").strip()
+    if not content:
+        return ""
+    lowered = content.lower()
+    if (
+        content.startswith(("http://", "https://", "eyJ"))
+        or lowered.startswith("bearer ")
+    ):
+        return content
+
+    if not _CODE_SYNTAX_RE.search(content):
+        token = _JWT_RE.search(content)
+        if token:
+            return token.group(1)
+    blocks = [
+        body.strip() for body in _FENCED_BLOCK_RE.findall(content) if body.strip()
+    ]
+    if blocks:
+        prose = _FENCED_BLOCK_RE.sub(" ", content)
+        if not _CODE_SYNTAX_RE.search(prose):
+            return "\n\n".join(blocks)
+    return content
+
+
+def _code_audit_contract(
+    findings: list[dict[str, Any]],
+    remediation: str | None,
+) -> dict[str, Any]:
+    """Contrato de 7 claves a partir de hallazgos de ``audit_code``."""
+    origin = "Análisis determinista de código (Semgrep y reglas locales, sin LLM): "
+    if not findings:
+        return {
+            "decision": DECISION_ALLOW,
+            "risk_score": 0.0,
+            "attack_detected": False,
+            "attack_type": None,
+            "ai_diagnosis": origin + "no se detectaron vulnerabilidades en el contenido auditado.",
+            "remediation": None,
+            "alert_dispatched": False,
+        }
+    ranked = sorted(
+        findings,
+        key=lambda item: (
+            _SEVERITY_ORDER.get(item.get("severity"), len(_SEVERITY_ORDER)),
+            item.get("line") or 0,
+        ),
+    )
+    risk = max(
+        _FINDING_SEVERITY_RISK.get(item.get("severity"), 20.0) for item in ranked
+    )
+    decision = (
+        DECISION_BLOCK_AND_REVOKE if risk >= 70.0
+        else DECISION_REQUIRE_MFA if risk >= 35.0
+        else DECISION_ALLOW
+    )
+    summary = []
+    for item in ranked[:_MAX_LISTED_FINDINGS]:
+        line = f" (línea {item['line']})" if item.get("line") else ""
+        summary.append(
+            f"[{item.get('severity')}] {item.get('attack_type')}: "
+            f"{item.get('message')}{line}"
+        )
+    if len(ranked) > _MAX_LISTED_FINDINGS:
+        summary.append(f"y {len(ranked) - _MAX_LISTED_FINDINGS} hallazgos adicionales")
+    return {
+        "decision": decision,
+        "risk_score": risk,
+        "attack_detected": True,
+        "attack_type": str(ranked[0].get("attack_type") or "CODE_AUDIT"),
+        "ai_diagnosis": origin + "; ".join(summary),
+        "remediation": remediation,
+        "alert_dispatched": False,
+    }
+
+
+async def _deterministic_code_audit(
+    payload: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Auditoría de código sin LLM para cuando el motor no entregó un resultado.
+
+    Reutiliza el análisis determinista del motor —``audit_code`` y
+    ``build_code_remediation`` de ``hermes_engine.auditors.code_jwt``— con el
+    import perezoso habitual, de modo que un timeout del LLM remoto (o un motor
+    caído) devuelva las vulnerabilidades reales y su código parcheado en lugar
+    del fallback genérico. Devuelve ``None`` si no hay contenido que auditar o
+    el módulo no está disponible.
+    """
+    content = _code_audit_content(payload)
+    if not content:
+        return None
+    try:
+        from hermes_engine.auditors.code_jwt import (
+            audit_code,
+            build_code_remediation,
+        )
+    except Exception:
+        logger.warning(
+            "hermes_engine.auditors.code_jwt no está disponible; AUDIT_CODE no "
+            "puede ejecutar el análisis determinista.",
+            exc_info=True,
+        )
+        return None
+    try:
+        findings = list(await audit_code(content))
+    except Exception:
+        # Semgrep es un binario externo: se reintenta con las reglas locales.
+        logger.warning(
+            "audit_code falló con Semgrep; se reintenta solo con reglas locales.",
+            exc_info=True,
+        )
+        try:
+            findings = list(await audit_code(content, use_semgrep=False))
+        except Exception:
+            logger.exception("El análisis determinista de código falló por completo.")
+            return None
+    remediation = build_code_remediation(findings) if findings else None
+    return _code_audit_contract(findings, remediation)
+
+
 async def _fallback_evaluate(event_type: str, payload: dict[str, Any]) -> dict[str, Any]:
     """
     Heurística determinista (sin LLM, sin red) que respeta el contrato.
@@ -199,7 +388,9 @@ async def _fallback_evaluate(event_type: str, payload: dict[str, Any]) -> dict[s
     La política espeja la del propio motor (``hermes_engine/nodes.py``):
     identidad desconocida -> bloqueo; credenciales inválidas o anomalía ->
     MFA obligatoria; fuerza bruta sostenida -> bloqueo; todo acceso al
-    honeypot -> bloqueo y hallazgo.
+    honeypot -> bloqueo y hallazgo. ``AUDIT_CODE`` / ``CODE_AUDIT`` ejecutan
+    además el análisis determinista de código del motor (ver
+    ``_deterministic_code_audit``).
     """
     p = payload or {}
     event = (event_type or "").strip().upper()
@@ -295,6 +486,13 @@ async def _fallback_evaluate(event_type: str, payload: dict[str, Any]) -> dict[s
             "remediation": None,
             "alert_dispatched": False,
         }
+
+    if event in _CODE_AUDIT_EVENTS:
+        # La auditoría de código nunca degrada al aviso genérico: las reglas
+        # deterministas del motor no dependen del LLM.
+        deterministic = await _deterministic_code_audit(payload)
+        if deterministic is not None:
+            return deterministic
 
     # Eventos de auditoría aún sin flujo: misma política que el motor real.
     return {
@@ -557,6 +755,7 @@ def build_user_embedding(payload: dict[str, Any]) -> list[float] | None:
 __all__ = [
     "EVENT_AD_AUDIT",
     "EVENT_API_AUDIT",
+    "EVENT_AUDIT_CODE",
     "EVENT_AWS_AUDIT",
     "EVENT_CHAT_COPILOT",
     "EVENT_CLOUD_AUDIT",
@@ -564,6 +763,7 @@ __all__ = [
     "EVENT_HONEYPOT",
     "EVENT_LINUX_AUDIT",
     "EVENT_LOGIN",
+    "LLM_TIMEOUT_SECONDS",
     "build_user_embedding",
     "evaluate_chat_copilot",
     "evaluate_iam_event_safe",

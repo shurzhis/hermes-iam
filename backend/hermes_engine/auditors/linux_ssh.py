@@ -11,6 +11,7 @@ import shlex
 import tempfile
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -22,7 +23,23 @@ except ImportError:  # pragma: no cover - depende del entorno de despliegue.
 logger = logging.getLogger(__name__)
 
 SSH_TIMEOUT_SECONDS = 5.0
+#: La aplicación de un parche puede tardar más que una lectura de auditoría:
+#: incluye respaldo, ejecución del script, ``sshd -t``, recarga y comprobante.
+PATCH_TIMEOUT_SECONDS = float(os.getenv("HERMES_PATCH_TIMEOUT", "60"))
 Decision = Literal["ALLOW", "REQUIRE_MFA", "BLOCK_AND_REVOKE"]
+
+#: Rutas fijas del hardening SSH. Ningún valor procede del payload.
+SSHD_CONFIG_PATH = "/etc/ssh/sshd_config"
+SSHD_CONFIG_BACKUP_PATH = "/etc/ssh/sshd_config.hermes.bak"
+HARDENING_RECEIPT_PATH = "/tmp/hermes_hardening_ready.txt"
+HARDENING_RECEIPT_HOME = "~/hermes_hardening_ready.txt"
+
+#: La remediación del motor llega en Markdown; si contiene bloques shell se
+#: ejecuta únicamente el contenido de esos bloques.
+_FENCED_SHELL_BLOCK_RE = re.compile(
+    r"```(?:bash|sh|shell)\s*\n(.*?)```",
+    re.IGNORECASE | re.DOTALL,
+)
 
 # Comandos fijos: ningún fragmento procede del payload o de un LLM.
 READONLY_SSH_COMMANDS: dict[str, str] = {
@@ -457,8 +474,12 @@ def _connect_paramiko(credentials: _Credentials) -> Any:
         raise
 
 
-def _exec_paramiko(client: Any, command: str) -> tuple[int, str, str]:
-    _, stdout, stderr = client.exec_command(command, timeout=SSH_TIMEOUT_SECONDS)
+def _exec_paramiko(
+    client: Any,
+    command: str,
+    timeout: float = SSH_TIMEOUT_SECONDS,
+) -> tuple[int, str, str]:
+    _, stdout, stderr = client.exec_command(command, timeout=timeout)
     output = stdout.read().decode("utf-8", errors="replace")
     error = stderr.read().decode("utf-8", errors="replace")
     exit_code = int(stdout.channel.recv_exit_status())
@@ -1115,6 +1136,293 @@ def _evaluate_snapshot(snapshot: _Snapshot) -> dict[str, Any]:
     return result
 
 
+def _patch_credentials(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+) -> _Credentials:
+    """Valida el objetivo SSH del parche y construye credenciales efímeras."""
+    target_host = str(host or "").strip()
+    target_user = str(username or "").strip()
+    secret = str(password or "")
+    try:
+        target_port = int(port)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("El puerto SSH debe ser un entero entre 1 y 65535.") from exc
+    if not 1 <= target_port <= 65535:
+        raise ValueError("El puerto SSH debe estar entre 1 y 65535.")
+    if not target_host or not target_user or not secret:
+        raise ValueError(
+            "Aplicar el parche SSH requiere host, username y password."
+        )
+    if any(character in target_host for character in "\x00\r\n") or target_host.startswith("-"):
+        raise ValueError("El host SSH contiene caracteres no válidos.")
+    if any(character in target_user for character in "\x00\r\n") or target_user.startswith("-"):
+        raise ValueError("El usuario SSH contiene caracteres no válidos.")
+    return _Credentials(
+        host=target_host,
+        port=target_port,
+        username=target_user,
+        password=secret,
+        key_filename="",
+        passphrase="",
+        known_hosts=str(os.getenv("LINUX_AUDIT_KNOWN_HOSTS", "")).strip(),
+    )
+
+
+def _prepare_patch_script(patch_script: str) -> str:
+    """Devuelve el script ejecutable; acepta Markdown con bloques shell."""
+    text = str(patch_script or "").replace("\x00", "")
+    blocks = _FENCED_SHELL_BLOCK_RE.findall(text)
+    if blocks:
+        return "\n".join(block.strip() for block in blocks if block.strip())
+    return text
+
+
+def _patch_failure(
+    message: str,
+    stdout: str = "",
+    stderr: str = "",
+) -> dict[str, Any]:
+    return {
+        "applied": False,
+        "receipt_path": None,
+        "receipt_content": None,
+        "stdout": stdout,
+        "stderr": stderr,
+        "error": message,
+    }
+
+
+def _restore_sshd_config(
+    client: Any,
+    stdout_parts: list[str],
+    stderr_parts: list[str],
+) -> None:
+    """Restaura el respaldo del sshd_config sin ocultar el fallo original."""
+    command = (
+        f"if [ -f {SSHD_CONFIG_BACKUP_PATH} ]; then "
+        f"cp -p {SSHD_CONFIG_BACKUP_PATH} {SSHD_CONFIG_PATH}; "
+        "fi"
+    )
+    try:
+        _, output, error = _exec_paramiko(
+            client, command, timeout=PATCH_TIMEOUT_SECONDS
+        )
+    except Exception as exc:
+        stderr_parts.append(f"restore: {_clean_error(exc)}")
+        return
+    stdout_parts.append(output)
+    stderr_parts.append(error)
+
+
+def _build_hardening_receipt(host: str, username: str, script: str) -> str:
+    return (
+        f"Fecha (ISO): {datetime.now(timezone.utc).isoformat()}\n"
+        f"Host: {host}\n"
+        f"Usuario: {username}\n"
+        f"Estado: LISTO\n"
+        f"Cambios aplicados:\n{script.rstrip()}\n"
+    )
+
+
+def _apply_linux_patch_ssh_sync(
+    credentials: _Credentials,
+    patch_script: str,
+) -> dict[str, Any]:
+    """Implementación bloqueante del parche; se invoca desde un hilo."""
+    script = _prepare_patch_script(patch_script)
+    if not script.strip():
+        return _patch_failure("El script de parche está vacío.")
+
+    stdout_parts: list[str] = []
+    stderr_parts: list[str] = []
+    try:
+        client = _connect_paramiko(credentials)
+    except Exception as exc:
+        return _patch_failure(
+            f"No se pudo conectar por SSH con "
+            f"{credentials.host}:{credentials.port}: {_clean_error(exc)}"
+        )
+
+    try:
+        # 1) Respaldo del sshd_config actual (si existe).
+        backup_command = (
+            f"if [ -f {SSHD_CONFIG_PATH} ]; then "
+            f"cp -p {SSHD_CONFIG_PATH} {SSHD_CONFIG_BACKUP_PATH} "
+            "&& echo 'hermes-backup-created'; "
+            "else echo 'hermes-backup-skipped'; fi"
+        )
+        try:
+            backup_code, backup_output, backup_error = _exec_paramiko(
+                client, backup_command, timeout=PATCH_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            return _patch_failure(
+                f"No se pudo respaldar {SSHD_CONFIG_PATH}: {_clean_error(exc)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+        stdout_parts.append(backup_output)
+        stderr_parts.append(backup_error)
+        if backup_code != 0:
+            return _patch_failure(
+                f"No se pudo respaldar {SSHD_CONFIG_PATH} "
+                f"(exit_code={backup_code}): {_clean_error(backup_error)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+
+        # 2) Aplicación del parche.
+        try:
+            apply_code, apply_output, apply_error = _exec_paramiko(
+                client, script, timeout=PATCH_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            _restore_sshd_config(client, stdout_parts, stderr_parts)
+            return _patch_failure(
+                f"El script de parche falló: {_clean_error(exc)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+        stdout_parts.append(apply_output)
+        stderr_parts.append(apply_error)
+        if apply_code != 0:
+            _restore_sshd_config(client, stdout_parts, stderr_parts)
+            return _patch_failure(
+                f"El script de parche terminó con exit_code={apply_code}: "
+                f"{_clean_error(apply_error)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+
+        # 3) Validación sintáctica de sshd antes de recargar.
+        try:
+            validate_code, validate_output, validate_error = _exec_paramiko(
+                client, "sshd -t", timeout=PATCH_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            _restore_sshd_config(client, stdout_parts, stderr_parts)
+            return _patch_failure(
+                f"sshd -t no pudo ejecutarse: {_clean_error(exc)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+        stdout_parts.append(validate_output)
+        stderr_parts.append(validate_error)
+        if validate_code != 0:
+            _restore_sshd_config(client, stdout_parts, stderr_parts)
+            return _patch_failure(
+                f"sshd -t rechazó la configuración "
+                f"(exit_code={validate_code}): {_clean_error(validate_error)}. "
+                f"Se restauró {SSHD_CONFIG_BACKUP_PATH}.",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+
+        # 4) Recarga del demonio solo después de validar.
+        reload_command = (
+            "systemctl reload sshd || service ssh reload || "
+            "kill -HUP $(pidof sshd)"
+        )
+        try:
+            reload_code, reload_output, reload_error = _exec_paramiko(
+                client, reload_command, timeout=PATCH_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            _restore_sshd_config(client, stdout_parts, stderr_parts)
+            return _patch_failure(
+                f"No se pudo recargar sshd: {_clean_error(exc)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+        stdout_parts.append(reload_output)
+        stderr_parts.append(reload_error)
+        if reload_code != 0:
+            _restore_sshd_config(client, stdout_parts, stderr_parts)
+            return _patch_failure(
+                f"No se pudo recargar sshd (exit_code={reload_code}): "
+                f"{_clean_error(reload_error)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+
+        # 5) Comprobante en /tmp y en el home del usuario.
+        receipt = _build_hardening_receipt(
+            credentials.host, credentials.username, script
+        )
+        receipt_command = (
+            f"printf '%s\\n' {shlex.quote(receipt)} > {HARDENING_RECEIPT_PATH} "
+            f"&& cp {HARDENING_RECEIPT_PATH} {HARDENING_RECEIPT_HOME}"
+        )
+        try:
+            receipt_code, receipt_output, receipt_error = _exec_paramiko(
+                client, receipt_command, timeout=PATCH_TIMEOUT_SECONDS
+            )
+        except Exception as exc:
+            stderr_parts.append(f"receipt: {_clean_error(exc)}")
+        else:
+            stdout_parts.append(receipt_output)
+            stderr_parts.append(receipt_error)
+            if receipt_code != 0:
+                stderr_parts.append(
+                    f"receipt: exit_code={receipt_code} "
+                    f"{_clean_error(receipt_error)}"
+                )
+
+        return {
+            "applied": True,
+            "receipt_path": HARDENING_RECEIPT_PATH,
+            "receipt_content": receipt,
+            "stdout": "".join(stdout_parts),
+            "stderr": "".join(stderr_parts),
+        }
+    finally:
+        try:
+            client.close()
+        except Exception:
+            logger.warning(
+                "No se pudo cerrar limpiamente la sesión SSH de %s:%s",
+                credentials.host,
+                credentials.port,
+            )
+
+
+async def apply_linux_patch_ssh(
+    host: str,
+    port: int,
+    username: str,
+    password: str,
+    patch_script: str,
+) -> dict[str, Any]:
+    """Aplica hardening SSH con aprobación HITL y deja un comprobante LISTO.
+
+    El trabajo bloqueante de Paramiko se ejecuta en un hilo. Después de
+    aplicar el script se valida con ``sshd -t``; si la validación falla se
+    restaura ``/etc/ssh/sshd_config.hermes.bak`` y se aborta. La contraseña
+    solo vive en memoria durante la operación y nunca forma parte del
+    resultado.
+    """
+    try:
+        credentials = _patch_credentials(host, port, username, password)
+    except ValueError as exc:
+        return _patch_failure(f"Configuración SSH inválida: {_clean_error(exc)}")
+
+    try:
+        return await asyncio.to_thread(
+            _apply_linux_patch_ssh_sync, credentials, patch_script
+        )
+    except _AuditUnavailable as exc:
+        return _patch_failure(_clean_error(exc))
+    except Exception as exc:
+        logger.exception("Fallo inesperado aplicando el parche SSH.")
+        return _patch_failure(
+            f"La aplicación del parche falló de forma controlada: "
+            f"{_clean_error(exc)}"
+        )
+
+
 async def audit_linux(
     payload: Mapping[str, Any] | None = None,
     demo_proof: bool = False,
@@ -1178,8 +1486,12 @@ async def audit_linux_ssh(
 
 __all__ = [
     "DEMO_PROOF_COMMAND",
+    "HARDENING_RECEIPT_PATH",
+    "PATCH_TIMEOUT_SECONDS",
     "READONLY_SSH_COMMANDS",
+    "SSHD_CONFIG_BACKUP_PATH",
     "SSH_TIMEOUT_SECONDS",
+    "apply_linux_patch_ssh",
     "audit_linux",
     "audit_linux_ssh",
 ]

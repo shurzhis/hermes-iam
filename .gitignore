@@ -10,3 +10,7 @@ _legacy_hermes/
 *.sqlite3
 dist/
 opencode.json
+
+.env*
+*.bak
+.cert/

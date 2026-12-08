@@ -282,7 +282,13 @@ class AuditLinuxIn(Schema):
 
 
 class AuditLinuxOut(Schema):
-    """Resultado del contrato ``evaluate_iam_event`` para ``LINUX_AUDIT``."""
+    """Resultado del contrato ``evaluate_iam_event`` para ``LINUX_AUDIT``.
+
+    Tras una auditoría real con hallazgos, ``hitl_required`` indica que el
+    parche de hardening SSH espera aprobación humana. ``approval_id`` es el
+    identificador efímero de un solo uso y ``hitl_prompt`` la pregunta que
+    debe confirmar el operador antes de ejecutar el cambio.
+    """
 
     decision: str
     risk_score: float
@@ -298,6 +304,21 @@ class AuditLinuxOut(Schema):
             "fallback limpio determinista construido aquí."
         ),
     )
+    hitl_required: bool = False
+    approval_id: str | None = None
+    hitl_prompt: str | None = None
+
+
+class AuditLinuxPatchIn(Schema):
+    """Cuerpo de POST /api/iam/audit-linux/apply-patch.
+
+    ``approval_id`` referencia la aprobación efímera guardada en caché por la
+    auditoría real (TTL 300 s, un solo uso). ``approved=False`` cancela sin
+    tocar el servidor.
+    """
+
+    approval_id: str = Field(..., min_length=1, max_length=128)
+    approved: bool
 
 
 class AuditCloudIn(Schema):
@@ -515,6 +536,7 @@ __all__ = [
     "AuditCodeOut",
     "AuditLinuxIn",
     "AuditLinuxOut",
+    "AuditLinuxPatchIn",
     "BannedIPOut",
     "ChallengeOut",
     "ChatEvaluationOut",

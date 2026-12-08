@@ -1,3 +1,4 @@
+import { pushAttackAlert } from "./AttackNotificationBar"
 import { useState } from "react"
 import type { FormEvent } from "react"
 
@@ -91,6 +92,15 @@ export default function ApiSelect({ thinking, onSendChat, onSendAuditApi, onClos
       setSocOutput(
         `[WAF · ${vector.label}] HTTP ${res.status} ${res.status === 403 ? "BLOQUEADO + IP REAL BANEADA" : ""}\n${detail}`,
       )
+      if (res.status === 403 || res.status === 429) {
+        pushAttackAlert({
+          vector: `WAF · ${vector.label}`,
+          source: "POST /login (Simulador)",
+          ip: "IP real cliente",
+          status: res.status,
+          detail: detail.slice(0, 140),
+        })
+      }
     } catch (err) {
       setSocOutput(`[WAF · ${vector.label}] Error de red: ${String(err)}`)
     } finally {

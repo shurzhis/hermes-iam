@@ -52,6 +52,16 @@ _ATTACK_SIGNATURES: tuple[tuple[str, str, tuple[str, ...]], ...] = (
             "$(",
         ),
     ),
+    (
+        "COOKIE_TAMPERING",
+        "A01:2025 Broken Access Control (Cookie Tampering)",
+        ("admin=true", "role=admin", "is_admin=1", "auth=bypass", "session=admin"),
+    ),
+    (
+        "FUZZING",
+        "A05:2025 Security Misconfiguration (Fuzzing)",
+        ("../../../../", "%00", "${jndi:", "AAAA" * 8, "FUZZ"),
+    ),
 )
 
 #: Firmas precompiladas: (attack_type, owasp, ((regex, literal), ...)).

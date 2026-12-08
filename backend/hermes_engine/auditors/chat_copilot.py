@@ -1066,6 +1066,19 @@ def extract_parameters(
 
 
 AUDIT_SEVERITY_RISK = {"CRITICAL": 100.0, "HIGH": 80.0, "MEDIUM": 50.0, "LOW": 20.0}
+_SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+_DECISION_RANK = {"ALLOW": 0, "REQUIRE_MFA": 1, "BLOCK_AND_REVOKE": 2}
+#: Riesgo a partir del cual un hallazgo determinista obliga a bloquear o a MFA.
+_BLOCK_RISK_THRESHOLD = 70.0
+_MFA_RISK_THRESHOLD = 35.0
+#: Máximo de hallazgos deterministas enumerados en el diagnóstico.
+_MAX_LISTED_FINDINGS = 10
+
+#: Timeout (segundos) de cada llamada LLM del copiloto. Un modelo remoto que
+#: no responde corta aquí y la auditoría continúa con la evidencia determinista.
+LLM_TIMEOUT_SECONDS = 12.0
+#: Sin reintentos HTTP: cada intento adicional volvería a esperar el timeout.
+LLM_MAX_RETRIES = 0
 
 
 class CodeAuditAssessment(BaseModel):
@@ -1096,7 +1109,7 @@ class AdvisoryAssessment(BaseModel):
     spoken_reply: str = Field(min_length=1)
 
 
-def _copilot_llm(timeout: float = 45.0) -> ChatOpenAI:
+def _copilot_llm(timeout: float = LLM_TIMEOUT_SECONDS) -> ChatOpenAI:
     return ChatOpenAI(
         base_url=os.environ["LLM_BASE_URL"],
         api_key=os.environ["LLM_API_KEY"],
@@ -1106,7 +1119,7 @@ def _copilot_llm(timeout: float = 45.0) -> ChatOpenAI:
         },
         temperature=0.0,
         timeout=timeout,
-        max_retries=1,
+        max_retries=LLM_MAX_RETRIES,
     )
 
 
@@ -1117,34 +1130,175 @@ def _empty_code_result() -> dict[str, Any]:
     )
 
 
+def _ranked_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Ordena por severidad (más grave primero) y conserva el orden por línea."""
+    return sorted(
+        findings,
+        key=lambda item: (
+            _SEVERITY_ORDER.get(item.get("severity"), len(_SEVERITY_ORDER)),
+            item.get("line") or 0,
+        ),
+    )
+
+
+def _static_risk(findings: list[dict[str, Any]]) -> float:
+    """Riesgo mínimo que impone la evidencia determinista (0 si no hay)."""
+    return max(
+        (AUDIT_SEVERITY_RISK.get(item["severity"], 20.0) for item in findings),
+        default=0.0,
+    )
+
+
+def _risk_decision(risk: float) -> Decision:
+    if risk >= _BLOCK_RISK_THRESHOLD:
+        return "BLOCK_AND_REVOKE"
+    if risk >= _MFA_RISK_THRESHOLD:
+        return "REQUIRE_MFA"
+    return "ALLOW"
+
+
+def _finding_summary(item: dict[str, Any]) -> str:
+    line = f" (linea {item['line']})" if item.get("line") else ""
+    return f"[{item['severity']}] {item['attack_type']}: {item['message']}{line}"
+
+
 def _static_code_result(findings: list[dict[str, Any]]) -> dict[str, Any]:
-    """Respaldo determinista si el modelo remoto no está disponible."""
+    """Resultado determinista con ``build_code_remediation`` como único respaldo.
+
+    Los hallazgos provienen de ``code_jwt.audit_code`` (Semgrep y reglas
+    locales); la remediación se construye con ``build_code_remediation``, que
+    incluye el código parcheado de cada hallazgo.
+    """
     if not findings:
         return contract_result(
             decision="ALLOW", risk_score=0.0, attack_detected=False, attack_type=None,
             ai_diagnosis="No se detectaron vulnerabilidades en el contenido auditado.",
             remediation=None,
         )
-    ranked = sorted(
-        findings,
-        key=lambda item: AUDIT_SEVERITY_RISK.get(item["severity"], 20.0),
-        reverse=True,
-    )
-    risk = max(AUDIT_SEVERITY_RISK.get(item["severity"], 20.0) for item in ranked)
-    decision: Decision = (
-        "BLOCK_AND_REVOKE" if risk >= 70.0 else "REQUIRE_MFA" if risk >= 35.0 else "ALLOW"
-    )
-    diagnosis = [
-        f"[{item['severity']}] {item['attack_type']}: {item['message']}"
-        + (f" (linea {item['line']})" if item.get("line") else "")
-        for item in ranked[:10]
-    ]
-    if len(ranked) > 10:
-        diagnosis.append(f"y {len(ranked) - 10} hallazgos adicionales")
+    ranked = _ranked_findings(findings)
+    risk = _static_risk(ranked)
+    diagnosis = [_finding_summary(item) for item in ranked[:_MAX_LISTED_FINDINGS]]
+    if len(ranked) > _MAX_LISTED_FINDINGS:
+        diagnosis.append(f"y {len(ranked) - _MAX_LISTED_FINDINGS} hallazgos adicionales")
     return contract_result(
-        decision=decision, risk_score=risk, attack_detected=True,
+        decision=_risk_decision(risk), risk_score=risk, attack_detected=True,
         attack_type=ranked[0]["attack_type"], ai_diagnosis="; ".join(diagnosis),
         remediation=build_code_remediation(ranked),
+    )
+
+
+async def _deterministic_findings(
+    content: str, **options: Any,
+) -> list[dict[str, Any]]:
+    """Ejecuta ``code_jwt.audit_code`` pase lo que pase con Semgrep o el LLM.
+
+    Un fallo inesperado del análisis reintenta con las reglas locales solas y,
+    como último recurso, devuelve una lista vacía: nunca interrumpe la auditoría.
+    """
+    try:
+        return list(await audit_code(content, **options))
+    except Exception:
+        logger.exception("Falló el análisis determinista; se reintenta sin Semgrep.")
+    try:
+        return list(await audit_code(content, use_semgrep=False))
+    except Exception:
+        logger.exception("Fallaron las reglas locales; se continúa solo con el LLM.")
+        return []
+
+
+async def deterministic_code_audit(
+    content: str, **options: Any,
+) -> dict[str, Any]:
+    """Auditoría 100 % determinista: ``audit_code`` + ``build_code_remediation``.
+
+    No consulta al LLM. Es la base de ``run_code_audit`` y el respaldo cuando el
+    modelo remoto no responde: siempre devuelve vulnerabilidades reales y el
+    código parcheado que produzcan las reglas.
+    """
+    content = str(content or "").strip()
+    if not content:
+        return _empty_code_result()
+    return _static_code_result(await _deterministic_findings(content, **options))
+
+
+def _is_llm_timeout(exc: BaseException) -> bool:
+    """Distingue un timeout del modelo de otros errores recuperables.
+
+    ``asyncio.TimeoutError`` es ``TimeoutError`` desde Python 3.11; el cliente
+    OpenAI envuelve los suyos en ``APITimeoutError`` (se compara por nombre para
+    no acoplar este módulo al paquete ``openai``).
+    """
+    if isinstance(exc, (TimeoutError, httpx.TimeoutException)):
+        return True
+    return type(exc).__name__ in {
+        "APITimeoutError", "ReadTimeout", "ConnectTimeout", "WriteTimeout", "PoolTimeout",
+    }
+
+
+def _merge_code_assessment(
+    assessment: CodeAuditAssessment, findings: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Combina el matiz del LLM con la evidencia determinista, que nunca se descarta.
+
+    El modelo puede explicar mejor un hallazgo, pero no puede omitirlo: si las
+    reglas detectaron vulnerabilidades, el resultado las enumera, eleva el riesgo
+    y la decisión al mínimo que imponen y conserva su código parcheado.
+    """
+    ranked = _ranked_findings(findings)
+    static_risk = _static_risk(ranked)
+    risk_score = max(float(assessment.risk_score), static_risk)
+    decision = max(
+        (assessment.decision, _risk_decision(static_risk)), key=_DECISION_RANK.get,
+    )
+    attack_detected = assessment.attack_detected or bool(ranked)
+
+    diagnosis = assessment.ai_diagnosis.strip()
+    references = list(dict.fromkeys(
+        str(reference).strip()
+        for reference in assessment.owasp_references + assessment.cwe_references
+        if str(reference).strip()
+    ))
+    if references:
+        diagnosis += "\n\nReferencias OWASP/CWE: " + ", ".join(references)
+    if ranked:
+        listed = [_finding_summary(item) for item in ranked[:_MAX_LISTED_FINDINGS]]
+        if len(ranked) > _MAX_LISTED_FINDINGS:
+            listed.append(f"y {len(ranked) - _MAX_LISTED_FINDINGS} hallazgos adicionales")
+        diagnosis += (
+            "\n\nHallazgos deterministas (Semgrep y reglas locales):\n- "
+            + "\n- ".join(listed)
+        )
+
+    remediation = assessment.remediation
+    if ranked:
+        patched = build_code_remediation(ranked)
+        if remediation and remediation.strip():
+            # Se conserva la explicación del modelo y se añade la de las reglas.
+            remediation = (
+                remediation.rstrip()
+                + "\n\n"
+                + patched.replace(
+                    "### Explicación y solución",
+                    "### Explicación y solución (hallazgos deterministas)",
+                    1,
+                )
+            )
+        else:
+            remediation = patched
+
+    return contract_result(
+        decision=decision,
+        risk_score=risk_score,
+        attack_detected=attack_detected,
+        attack_type=assessment.attack_type or (ranked[0]["attack_type"] if ranked else None),
+        ai_diagnosis=diagnosis,
+        remediation=remediation,
+        # Si el modelo no vio el hallazgo, su resumen hablado ya no es válido.
+        spoken_reply=(
+            assessment.spoken_reply
+            if assessment.attack_detected or not ranked
+            else None
+        ),
     )
 
 
@@ -1161,8 +1315,14 @@ async def run_code_audit(params: Mapping[str, Any]) -> dict[str, Any]:
         options["probe_urls"] = probe
     if "use_semgrep" in params:
         options["use_semgrep"] = semgrep
-    findings = await audit_code(content, **options)
 
+    # 1) La evidencia determinista se calcula siempre y antes que nada: existe
+    #    aunque el modelo remoto falle o agote su timeout.
+    findings = await _deterministic_findings(content, **options)
+    static_result = _static_code_result(findings)
+
+    # 2) El LLM solo matiza esa evidencia; espera como máximo
+    #    LLM_TIMEOUT_SECONDS y sin reintentos.
     try:
         assessment = await _copilot_llm().with_structured_output(CodeAuditAssessment).ainvoke(
             [
@@ -1187,31 +1347,18 @@ async def run_code_audit(params: Mapping[str, Any]) -> dict[str, Any]:
         )
         if not isinstance(assessment, CodeAuditAssessment):
             assessment = CodeAuditAssessment.model_validate(assessment)
-    except Exception:
-        logger.exception("Falló la evaluación LLM de código; se usará el resultado estático.")
-        return enforce_weak_password_policy(_static_code_result(findings), content)
+    except Exception as exc:
+        if _is_llm_timeout(exc):
+            logger.warning(
+                "El modelo excedió %.1fs evaluando el código; se devuelve el "
+                "resultado determinista.", LLM_TIMEOUT_SECONDS,
+            )
+        else:
+            logger.exception("Falló la evaluación LLM de código; se usará el resultado estático.")
+        return enforce_weak_password_policy(static_result, content)
 
-    references = list(dict.fromkeys(
-        str(reference).strip()
-        for reference in assessment.owasp_references + assessment.cwe_references
-        if str(reference).strip()
-    ))
-    diagnosis = assessment.ai_diagnosis.strip()
-    if references:
-        diagnosis += "\n\nReferencias OWASP/CWE: " + ", ".join(references)
-    remediation = assessment.remediation
-    if assessment.attack_detected and not remediation and findings:
-        remediation = build_code_remediation(findings)
-    result = contract_result(
-        decision=assessment.decision,
-        risk_score=assessment.risk_score,
-        attack_detected=assessment.attack_detected,
-        attack_type=assessment.attack_type,
-        ai_diagnosis=diagnosis,
-        remediation=remediation,
-        spoken_reply=assessment.spoken_reply,
-    )
-    return enforce_weak_password_policy(result, content)
+    # 3) El modelo matiza, pero las vulnerabilidades reales y su parche se conservan.
+    return enforce_weak_password_policy(_merge_code_assessment(assessment, findings), content)
 
 
 class _URLFormParser(HTMLParser):
@@ -1532,7 +1679,7 @@ async def run_url_audit(params: Mapping[str, Any]) -> dict[str, Any]:
         return _url_network_result(evidence)
 
     try:
-        assessment = await _copilot_llm(timeout=30.0).with_structured_output(
+        assessment = await _copilot_llm().with_structured_output(
             URLAuditAssessment
         ).ainvoke(
             [
@@ -1620,31 +1767,48 @@ async def run_advisory(message: str, history: Any = None) -> dict[str, Any]:
         HumanMessage(content=request_content),
     ]
     try:
-        assessment = await _copilot_llm(timeout=30.0).with_structured_output(
+        assessment = await _copilot_llm().with_structured_output(
             AdvisoryAssessment
         ).ainvoke(messages)
         if not isinstance(assessment, AdvisoryAssessment):
             assessment = AdvisoryAssessment.model_validate(assessment)
         diagnosis = assessment.ai_diagnosis.strip()
         spoken = assessment.spoken_reply.strip()
-    except Exception:
-        logger.exception(
-            "Falló la salida estructurada del copiloto; se intentará una respuesta de texto."
-        )
-        try:
-            response = await _copilot_llm(timeout=30.0).ainvoke(messages)
-            diagnosis = response.content.strip()
-            spoken = diagnosis
-        except Exception:
-            logger.exception("Falló la conversación con el modelo del copiloto.")
+    except Exception as exc:
+        if _is_llm_timeout(exc):
+            # Sin reintentos: una segunda llamada solo volvería a esperar el
+            # timeout completo del modelo.
+            logger.warning(
+                "El modelo excedió %.1fs en la conversación; no se reintenta.",
+                LLM_TIMEOUT_SECONDS,
+            )
             diagnosis = (
-                "No pude consultar al modelo para responder ahora. "
-                "Revisa la configuración del proveedor LLM y vuelve a intentarlo."
+                "No pude consultar al modelo para responder ahora: agotó su "
+                "tiempo de espera. Revisa la configuración del proveedor LLM y "
+                "vuelve a intentarlo."
             )
             spoken = (
                 "No pude consultar al modelo para responderte. "
                 "Revisa la configuración del proveedor y vuelve a intentarlo."
             )
+        else:
+            logger.exception(
+                "Falló la salida estructurada del copiloto; se intentará una respuesta de texto."
+            )
+            try:
+                response = await _copilot_llm().ainvoke(messages)
+                diagnosis = response.content.strip()
+                spoken = diagnosis
+            except Exception:
+                logger.exception("Falló la conversación con el modelo del copiloto.")
+                diagnosis = (
+                    "No pude consultar al modelo para responder ahora. "
+                    "Revisa la configuración del proveedor LLM y vuelve a intentarlo."
+                )
+                spoken = (
+                    "No pude consultar al modelo para responderte. "
+                    "Revisa la configuración del proveedor y vuelve a intentarlo."
+                )
     return contract_result(
         decision="ALLOW", risk_score=0.0, attack_detected=False, attack_type=None,
         ai_diagnosis=diagnosis, remediation=None, spoken_reply=spoken,
@@ -1882,9 +2046,11 @@ def sanitize_copilot_payload(payload: Mapping[str, Any] | str | None) -> dict[st
 
 
 __all__ = [
+    "LLM_MAX_RETRIES", "LLM_TIMEOUT_SECONDS",
     "WEAK_PASSWORD_ATTACK_TYPE", "WEAK_PASSWORD_RISK_SCORE", "audit_copilot",
     "build_copilot_plan", "build_spoken_reply",
-    "chat_copilot", "classify_intent", "contains_code_audit_syntax", "detect_intent",
+    "chat_copilot", "classify_intent", "contains_code_audit_syntax", "deterministic_code_audit",
+    "detect_intent",
     "detect_weak_password", "enforce_weak_password_policy", "execute_copilot_plan",
     "extract_parameters", "parse_copilot_message", "run_advisory", "run_code_audit", "run_copilot",
     "run_url_audit", "safe_copilot_plan", "sanitize_copilot_payload",

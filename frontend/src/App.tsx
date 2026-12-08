@@ -1,4 +1,5 @@
 import { useCallback, useState } from 'react'
+import AttackNotificationBar from './components/AttackNotificationBar'
 import BannedIpsPanel from './components/BannedIpsPanel'
 import ChatConsole from './components/ChatConsole'
 import LoginPortal from './components/LoginPortal'
@@ -61,6 +62,7 @@ function App() {
   return (
     <div className="app">
       <MatrixRain />
+      <AttackNotificationBar token={token} />
       <div className="app__split">
         <ChatConsole
           token={token}

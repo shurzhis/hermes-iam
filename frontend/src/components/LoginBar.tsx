@@ -1,3 +1,4 @@
+import { pushAttackAlert } from './AttackNotificationBar'
 import { useState } from 'react'
 import type { FormEvent } from 'react'
 import { HermesApiError, hermesApi, toApiErrorMessage } from '../api/client'
@@ -242,6 +243,22 @@ export default function LoginBar({ token, onLoginSuccess, onLogout, onNote }: Lo
         )
       } else {
         const message = toApiErrorMessage(cause)
+        const status = cause instanceof HermesApiError ? cause.status : 403
+        const rawInput = (username + " " + password + " " + message).toLowerCase()
+        const vector = rawInput.includes("select") || rawInput.includes(" or ") || rawInput.includes("--")
+          ? "LOGIN · SQL_INJECTION"
+          : rawInput.includes("<script") || rawInput.includes("onerror") || rawInput.includes("alert(")
+            ? "LOGIN · XSS"
+            : status === 429 || rawInput.includes("flood") || rawInput.includes("rate")
+              ? "LOGIN · DoS_FLOOD"
+              : "LOGIN · WAF_BLOCK"
+        pushAttackAlert({
+          vector,
+          source: "POST /login (Barra Superior)",
+          ip: simulatedIp.trim() || "IP real cliente",
+          status,
+          detail: message.slice(0, 140),
+        })
         setError(message)
         onNote(`login rechazado · ${message}`, 'err')
       }

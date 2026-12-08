@@ -26,6 +26,11 @@ Montada en la raíz de ``core.urls``. Endpoints:
 - POST /remediate            — ejecuta una remediación confirmada vía
                               ``hermes_engine.remediator.apply_remediation``
                               y persiste el resultado en telemetría.
+- POST /api/iam/report/pdf   — reporte descargable (PDF) de la última
+                              auditoría o de los datos enviados (alias
+                              /report/pdf).
+- GET  /api/iam/report/pdf/latest — reporte descargable de la última
+                              auditoría registrada (alias /report/pdf/latest).
 
 
 Las respuestas de chat, las auditorías y el señuelo exponen siempre
@@ -43,6 +48,9 @@ está disponible: el arranque del servidor nunca se bloquea.
 import asyncio
 import hashlib
 import inspect
+import logging
+from collections.abc import Mapping
+from typing import Any
 
 from django.http import HttpResponse
 from ninja import File, NinjaAPI, Schema, UploadedFile
@@ -50,7 +58,13 @@ from ninja.errors import HttpError
 
 from iam.models import SecurityFinding, TelemetryLog
 from iam.notifier import coords_for_location, notify_developer
-from iam.pdf_report import generate_pdf_report
+from iam.pdf_report import (
+    DEFAULT_REPORT_OBJECTIVE,
+    PDF_REPORT_FILENAME,
+    TEXT_REPORT_FILENAME,
+    generate_pdf_report,
+    render_text_report,
+)
 from iam.phishing import (
     RISK_CLEAN,
     RISK_PHISHING,
@@ -86,18 +100,22 @@ def apply_remediation(target_type: str, params: dict):
     return _apply_remediation(target_type, params)
 
 
-PDF_FILENAME = "hermes-iam-report.pdf"
+PDF_FILENAME = PDF_REPORT_FILENAME
+
+logger = logging.getLogger(__name__)
 
 
 class ReportPdfIn(Schema):
-    """Cuerpo de POST /report/pdf.
+    """Cuerpo opcional de POST /api/iam/report/pdf.
 
     Permite generar el informe a partir de los datos de un hallazgo (sea o no
     persistido): objetivo, ``risk_score`` sobre 100, decisión, diagnóstico IA,
-    remediación y referencias OWASP/CISA KEV opcionales.
+    remediación y referencias OWASP/CISA KEV opcionales. Todos los campos
+    tienen valor por defecto: sin cuerpo (o solo con valores por defecto) el
+    informe se genera con la última auditoría registrada.
     """
 
-    objective: str = "Reporte de seguridad de identidades"
+    objective: str = DEFAULT_REPORT_OBJECTIVE
     risk_score: float = 0.0
     decision: str = "ALLOW"
     ai_diagnosis: str = ""
@@ -111,6 +129,130 @@ def _pdf_http_response(pdf_bytes: bytes) -> HttpResponse:
     response = HttpResponse(pdf_bytes, content_type="application/pdf")
     response["Content-Disposition"] = f'attachment; filename="{PDF_FILENAME}"'
     return response
+
+
+def _text_http_response(text: str) -> HttpResponse:
+    """Respuesta de descarga del informe renderizado en texto plano (UTF-8)."""
+    response = HttpResponse(text, content_type="text/plain; charset=utf-8")
+    response["Content-Disposition"] = f'attachment; filename="{TEXT_REPORT_FILENAME}"'
+    return response
+
+
+#: Eventos que se consideran auditorías al buscar "la última auditoría" (todo
+#: salvo LOGIN y HONEYPOT, que son evaluaciones de acceso, no auditorías).
+_REPORT_AUDIT_EVENT_TYPES = (
+    TelemetryLog.EventType.CODE_AUDIT,
+    TelemetryLog.EventType.API_AUDIT,
+    TelemetryLog.EventType.AWS_AUDIT,
+    TelemetryLog.EventType.CLOUD_AUDIT,
+    TelemetryLog.EventType.LINUX_AUDIT,
+    TelemetryLog.EventType.AD_AUDIT,
+    TelemetryLog.EventType.PHISHING,
+    "URL_AUDIT",
+)
+
+_EMPTY_REPORT: dict[str, Any] = {
+    "objective": "Sin auditorías registradas",
+    "risk_score": 0.0,
+    "decision": "SIN_DATOS",
+    "ai_diagnosis": (
+        "Aún no hay auditorías ni hallazgos registrados en Hermes-IAM. Ejecuta "
+        "una auditoría (por ejemplo POST /api/iam/audit-code o POST /api/iam/chat) "
+        "y vuelve a descargar el reporte."
+    ),
+    "remediation": None,
+}
+
+
+def _report_data_from_payload(payload: ReportPdfIn) -> dict[str, Any]:
+    """Datos del informe a partir del cuerpo enviado por el cliente."""
+    return {
+        "objective": payload.objective,
+        "risk_score": payload.risk_score,
+        "decision": payload.decision,
+        "ai_diagnosis": payload.ai_diagnosis,
+        "remediation": payload.remediation,
+        "owasp_references": payload.owasp_references,
+        "cisa_kev_references": payload.cisa_kev_references,
+    }
+
+
+def _payload_has_report_data(payload: ReportPdfIn) -> bool:
+    """Indica si el cliente aportó algún dato propio (no solo valores por defecto)."""
+    return any(
+        (
+            payload.ai_diagnosis.strip(),
+            (payload.remediation or "").strip(),
+            payload.risk_score != 0.0,
+            payload.owasp_references,
+            payload.cisa_kev_references,
+            payload.objective.strip() not in ("", DEFAULT_REPORT_OBJECTIVE),
+        )
+    )
+
+
+async def _latest_report_data() -> dict[str, Any]:
+    """Datos del informe de la última auditoría registrada. Nunca falla ni devuelve 404.
+
+    Prioridad: el ``SecurityFinding`` más reciente (con la decisión de su
+    telemetría); si no hay hallazgos, la telemetría más reciente de una
+    auditoría; en su defecto, cualquier telemetría; y si la base está vacía,
+    un informe que lo indica. El payload de telemetría nunca se incluye: puede
+    contener el contenido auditado.
+    """
+    finding = (
+        await SecurityFinding.objects.select_related("telemetry_log")
+        .order_by("-timestamp", "-pk")
+        .afirst()
+    )
+    if finding is not None:
+        decision = finding.severity
+        if finding.telemetry_log is not None:
+            decision = finding.telemetry_log.decision
+        return {
+            "objective": (
+                f"Hallazgo {finding.attack_type or 'sin clasificar'} "
+                f"({finding.event_type})"
+            ),
+            "risk_score": finding.risk_score,
+            "decision": decision,
+            "ai_diagnosis": finding.ai_diagnosis,
+            "remediation": finding.remediation,
+            "generated_at": finding.timestamp,
+        }
+
+    telemetry = (
+        await TelemetryLog.objects.filter(event_type__in=_REPORT_AUDIT_EVENT_TYPES)
+        .order_by("-timestamp", "-pk")
+        .afirst()
+    )
+    if telemetry is None:
+        telemetry = await TelemetryLog.objects.order_by("-timestamp", "-pk").afirst()
+    if telemetry is not None:
+        return {
+            "objective": f"Auditoría {telemetry.event_type}",
+            "risk_score": telemetry.risk_score,
+            "decision": telemetry.decision,
+            "ai_diagnosis": (
+                f"Última auditoría registrada ({telemetry.event_type}) con decisión "
+                f"{telemetry.decision} y riesgo {float(telemetry.risk_score):.1f}/100. "
+                "El evento no generó un hallazgo de seguridad asociado."
+            ),
+            "remediation": None,
+            "generated_at": telemetry.timestamp,
+        }
+    return dict(_EMPTY_REPORT)
+
+
+def _report_response(report: Mapping[str, Any]) -> HttpResponse:
+    """Devuelve el informe como adjunto: PDF válido o, si ``fpdf2`` falla, texto."""
+    try:
+        return _pdf_http_response(generate_pdf_report(**report))
+    except Exception:
+        logger.exception(
+            "No se pudo generar el PDF del reporte; se devuelve renderizado en texto plano."
+        )
+    return _text_http_response(render_text_report(**report))
 
 
 api = NinjaAPI(
@@ -291,48 +433,47 @@ async def remediate(request, payload: RemediationIn) -> RemediationOut:
     return remediation
 
 
-@api.post("/report/pdf", tags=["reporting"])
-def report_pdf(request, payload: ReportPdfIn) -> HttpResponse:
-    """Genera y descarga un informe PDF con los datos recibidos."""
-    pdf_bytes = generate_pdf_report(
-        objective=payload.objective,
-        risk_score=payload.risk_score,
-        decision=payload.decision,
-        ai_diagnosis=payload.ai_diagnosis,
-        remediation=payload.remediation,
-        owasp_references=payload.owasp_references,
-        cisa_kev_references=payload.cisa_kev_references,
-    )
-    return _pdf_http_response(pdf_bytes)
+@api.post("/report/pdf", tags=["reporting"], include_in_schema=False)
+@api.post(
+    "/api/iam/report/pdf",
+    tags=["reporting"],
+    summary="Reporte descargable de la última auditoría",
+    description=(
+        "Devuelve el informe PDF como adjunto (Content-Disposition: attachment; "
+        "filename=hermes-iam-report.pdf). Sin cuerpo, o con uno vacío, usa la "
+        "última auditoría registrada; con cuerpo, usa los datos aportados "
+        "(objetivo, risk_score, decisión, diagnóstico, remediación y referencias). "
+        "Si el PDF no puede generarse, se devuelve el mismo informe en texto plano."
+    ),
+)
+async def report_pdf(request, payload: ReportPdfIn | None = None) -> HttpResponse:
+    """Genera y descarga el informe PDF.
+
+    El cuerpo es opcional porque el frontend invoca este endpoint sin él: en
+    ese caso (o si solo trae valores por defecto) el informe describe la última
+    auditoría registrada, igual que ``GET /api/iam/report/pdf/latest``.
+    """
+    if payload is not None and _payload_has_report_data(payload):
+        report = _report_data_from_payload(payload)
+    else:
+        report = await _latest_report_data()
+    return _report_response(report)
 
 
-@api.get("/report/pdf/latest", tags=["reporting"])
+@api.get("/report/pdf/latest", tags=["reporting"], include_in_schema=False)
+@api.get(
+    "/api/iam/report/pdf/latest",
+    tags=["reporting"],
+    summary="Reporte descargable de la última auditoría registrada",
+    description=(
+        "Devuelve como adjunto el informe de la auditoría más reciente: el "
+        "último hallazgo de seguridad o, si no hay ninguno, el último evento de "
+        "auditoría. Nunca responde 404: sin registros, el informe lo indica."
+    ),
+)
 async def report_pdf_latest(request) -> HttpResponse:
-    """Genera y descarga el informe PDF del último ``SecurityFinding``."""
-    finding = (
-        await SecurityFinding.objects.select_related("telemetry_log")
-        .order_by("-timestamp")
-        .afirst()
-    )
-    if finding is None:
-        raise HttpError(404, "No hay hallazgos de seguridad para reportar.")
-
-    decision = finding.severity
-    if finding.telemetry_log is not None:
-        decision = finding.telemetry_log.decision
-
-    pdf_bytes = generate_pdf_report(
-        objective=(
-            f"Hallazgo {finding.attack_type or 'sin clasificar'} "
-            f"({finding.event_type})"
-        ),
-        risk_score=finding.risk_score,
-        decision=decision,
-        ai_diagnosis=finding.ai_diagnosis,
-        remediation=finding.remediation,
-        generated_at=finding.timestamp,
-    )
-    return _pdf_http_response(pdf_bytes)
+    """Genera y descarga el informe PDF de la última auditoría registrada."""
+    return _report_response(await _latest_report_data())
 
 
 @api.post("/security/phishing/scan-gmail", tags=["phishing"])

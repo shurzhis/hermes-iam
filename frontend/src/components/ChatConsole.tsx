@@ -1,3 +1,4 @@
+import { pushAttackAlert } from './AttackNotificationBar'
 import { useEffect, useRef, useState } from 'react'
 import type { FormEvent, KeyboardEvent } from 'react'
 import {
@@ -339,6 +340,13 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
       await hermesApi.getHoneypotKeys({ canaryToken: HONEYTOKEN_CANARY })
     } catch (cause) {
       if (cause instanceof HermesApiError && cause.status === 403) {
+        pushAttackAlert({
+          vector: "HONEYTOKEN_CANARY",
+          source: "GET /honeypot/admin-keys",
+          ip: "IP real cliente",
+          status: 403,
+          detail: "Acceso a credencial señuelo sin Bearer; alerta crítica despachada.",
+        })
         const message =
           '403 · Authentication credentials were not provided. — señuelo activado: ' +
           'el acceso quedó registrado como incidente HONEYPOT; obsérvalo expandiéndolo en el radar.'
