@@ -410,19 +410,99 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
    * muestra su SHA-256 y el dictamen de VirusTotal, y locuciona el
    * spoken_reply.
    */
+  function isSourceCodeFile(file: File): boolean {
+    const name = file.name.toLowerCase()
+    if (name === "dockerfile" || name.startsWith(".env")) return true
+    const ext = name.split(".").pop() ?? ""
+    const codeExts = new Set([
+      "py", "js", "jsx", "ts", "tsx", "go", "java", "kt", "rs",
+      "php", "rb", "c", "cpp", "h", "cs", "sh", "bash", "sql",
+      "tf", "hcl", "yaml", "yml", "json", "toml", "xml", "html",
+    ])
+    return codeExts.has(ext)
+  }
+
+  /**
+   * Si el archivo es codigo fuente o configuracion, lo audita con SAST
+   * (POST /api/iam/audit-code); en caso contrario, lo envia a VirusTotal
+   * (POST /security/phishing/scan-file).
+   */
   async function scanFile(file: File): Promise<void> {
     if (thinking) return
-    addEntry('operator', `🧬 analizar archivo · ${file.name}`)
-    addEntry('system', 'subiendo archivo → POST /security/phishing/scan-file…', {
-      tone: 'warn',
+    addEntry("operator", `🧬 analizar archivo · ${file.name}`)
+
+    if (isSourceCodeFile(file)) {
+      if (file.size > 250 * 1024) {
+        addEntry("system", "el archivo supera 250 KB para auditoria SAST", {
+          tone: "err",
+        })
+        return
+      }
+      addEntry("system", "codigo fuente detectado → POST /api/iam/audit-code…", {
+        tone: "warn",
+      })
+      setThinking(true)
+      try {
+        const codeText = await file.text()
+        lastOrderRef.current = codeText
+        const baseUrl =
+          (import.meta as { env?: Record<string, string> }).env?.VITE_API_BASE_URL ?? ""
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+        }
+        if (token) headers.Authorization = `Bearer ${token}`
+
+        const response = await fetch(`${baseUrl}/api/iam/audit-code`, {
+          method: "POST",
+          headers,
+          body: JSON.stringify({ code: codeText }),
+        })
+        if (!response.ok) {
+          throw new Error(`HTTP ${response.status} al auditar codigo`)
+        }
+        const data = (await response.json()) as Record<string, unknown>
+        const decision = String(data.decision ?? "UNKNOWN")
+        const risk = Number(data.risk_score ?? 0).toFixed(1)
+        const attackType =
+          typeof data.attack_type === "string" && data.attack_type.trim()
+            ? ` · ${data.attack_type}`
+            : ""
+        const highRisk = Boolean(data.attack_detected) || decision !== "ALLOW"
+
+        addEntry(
+          "system",
+          `SAST · ${file.name} · decision ${decision} (riesgo ${risk}/100)${attackType}`,
+          { tone: highRisk ? "err" : "ok" },
+        )
+        if (typeof data.ai_diagnosis === "string" && data.ai_diagnosis.trim()) {
+          addEntry("hermes", data.ai_diagnosis.trim())
+        }
+        if (typeof data.remediation === "string" && data.remediation.trim()) {
+          addEntry("system", `Remediacion sugerida:
+${data.remediation.trim()}`, {
+            tone: "warn",
+          })
+        }
+        speakSpokenReply(data.spoken_reply)
+      } catch (cause) {
+        addEntry("system", toApiErrorMessage(cause), { tone: "err" })
+        voice.speak("")
+      } finally {
+        setThinking(false)
+      }
+      return
+    }
+
+    addEntry("system", "subiendo archivo → POST /security/phishing/scan-file…", {
+      tone: "warn",
     })
     setThinking(true)
     try {
       const data = await hermesApi.scanPhishingFile(file, { token })
       renderFileScan(file, data)
     } catch (cause) {
-      addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
-      voice.speak('')
+      addEntry("system", toApiErrorMessage(cause), { tone: "err" })
+      voice.speak("")
     } finally {
       setThinking(false)
     }
