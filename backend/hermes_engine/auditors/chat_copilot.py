@@ -2045,6 +2045,71 @@ def sanitize_copilot_payload(payload: Mapping[str, Any] | str | None) -> dict[st
     return safe
 
 
+
+# --- Hook de contexto SOC en vivo (PostgreSQL) ---
+_SOC_QUERY_HINTS = (
+    "resumen del panel",
+    "estado del panel",
+    "resumen de seguridad",
+    "estado de seguridad",
+    "ips bloqueadas",
+    "ips baneadas",
+    "ip bloqueada",
+    "ip baneada",
+    "ultimas vulnerabilidades",
+    "vulnerabilidades detectadas",
+    "ultimos hallazgos",
+    "telemetria",
+    "radar",
+    "alertas",
+    "honeytoken",
+)
+
+def _looks_like_live_soc_query(text: str) -> bool:
+    plain = normalized(text)
+    if JWT_RE.search(text) or URL_RE.search(text) or "```" in text:
+        return False
+    return any(hint in plain for hint in _SOC_QUERY_HINTS)
+
+_orig_safe_copilot_plan = safe_copilot_plan
+def safe_copilot_plan(message: str, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    if _looks_like_live_soc_query(message):
+        history = payload.get("history") if isinstance(payload, Mapping) else None
+        plan: dict[str, Any] = {"intent": "ADVISORY", "message": message, "parameters": {}}
+        if history is not None:
+            plan["history"] = history
+        return plan
+    return _orig_safe_copilot_plan(message, payload)
+
+_orig_run_advisory = run_advisory
+async def run_advisory(message: str, **kwargs: Any) -> dict[str, Any]:
+    if not os.environ.get("LLM_BASE_URL") and os.environ.get("GROQ_API_KEY"):
+        os.environ["LLM_BASE_URL"] = "https://api.groq.com/openai/v1"
+    if not os.environ.get("LLM_API_KEY") and os.environ.get("GROQ_API_KEY"):
+        os.environ["LLM_API_KEY"] = os.environ["GROQ_API_KEY"]
+    try:
+        from iam.soc_context import aget_live_soc_context, abuild_soc_fallback
+        live_ctx = await aget_live_soc_context()
+    except Exception:
+        live_ctx = ""
+        abuild_soc_fallback = None
+    enriched = f"{live_ctx}Consulta del operador: {message}" if live_ctx else message
+    res = await _orig_run_advisory(enriched, **kwargs)
+    if live_ctx and abuild_soc_fallback and "No pude consultar al modelo" in str(res.get("ai_diagnosis", "")):
+        fb = await abuild_soc_fallback()
+        return contract_result(
+            decision="ALLOW",
+            risk_score=0.0,
+            attack_detected=False,
+            attack_type=None,
+            ai_diagnosis=fb["ai_diagnosis"],
+            remediation=None,
+            alert_dispatched=False,
+            spoken_reply=fb["spoken_reply"],
+        )
+    return res
+# --- Fin hook SOC en vivo ---
+
 __all__ = [
     "LLM_MAX_RETRIES", "LLM_TIMEOUT_SECONDS",
     "WEAK_PASSWORD_ATTACK_TYPE", "WEAK_PASSWORD_RISK_SCORE", "audit_copilot",

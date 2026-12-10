@@ -87,6 +87,7 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
   const [downloadingPdf, setDownloadingPdf] = useState(false)
   const [pdfError, setPdfError] = useState<string | null>(null)
   const [hitlBusy, setHitlBusy] = useState(false)
+  const [hitlChoice, setHitlChoice] = useState<boolean | null>(null)
   const [hitlDone, setHitlDone] = useState(false)
 
   const approvalId =
@@ -115,6 +116,7 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
    */
   async function handleHitl(approved: boolean): Promise<void> {
     if (actions === null || hitlBusy || hitlDone) return
+    setHitlChoice(approved)
     setHitlBusy(true)
     try {
       await actions.confirmHitl(approvalId, approved)
@@ -210,7 +212,8 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
       {remediation.length > 0 && (
         <div className="eval__remediation">
           <RemediationBlock remediation={remediation} />
-          {actions !== null && (
+          {/* Un parche SSH pendiente solo se ejecuta mediante su aprobación HITL. */}
+          {actions !== null && !hitlRequired && (
             <button
               type="button"
               className="btn btn--ghost eval__apply"
@@ -236,6 +239,11 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
               ? hitlPrompt
               : 'La auditoría Linux requiere tu confirmación explícita para aplicar el parche por SSH.'}
           </p>
+          {!actions?.token && (
+            <p className="hitl__auth" role="status">
+              Sesión requerida: inicia sesión arriba en LoginBar para firmar la aprobación HITL.
+            </p>
+          )}
           <div className="hitl__actions">
             <button
               type="button"
@@ -246,7 +254,9 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
               disabled={hitlBusy || hitlDone || actions === null}
               title="aplica el parche por SSH y devuelve el recibo del host"
             >
-              {hitlBusy ? 'aplicando…' : '✅ Sí, aplicar parche por SSH'}
+              {hitlBusy && hitlChoice === true
+                ? 'aplicando…'
+                : '[✓ Aprobar y aplicar parche SSH]'}
             </button>
             <button
               type="button"
@@ -257,7 +267,7 @@ export default function EvaluationView({ evaluation, eventLabel }: EvaluationVie
               disabled={hitlBusy || hitlDone || actions === null}
               title="cancela la aprobación y descarta el parche pendiente"
             >
-              ✖ Cancelar
+              {hitlBusy && hitlChoice === false ? 'cancelando…' : '[✕ Cancelar]'}
             </button>
           </div>
           {hitlDone && (

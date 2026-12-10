@@ -45,6 +45,8 @@ async def apply_linux_patch_ssh(
     username: str,
     password: str,
     patch_script: str,
+    audit_id: str | None = None,
+    operator: str | None = None,
 ) -> dict:
     """Carga perezosa del aplicador de parches SSH del motor."""
     from hermes_engine.auditors.linux_ssh import (
@@ -52,7 +54,7 @@ async def apply_linux_patch_ssh(
     )
 
     return await _apply_linux_patch_ssh(
-        host, port, username, password, patch_script
+        host, port, username, password, patch_script, audit_id=audit_id, operator=operator
     )
 
 
@@ -178,7 +180,7 @@ async def audit_linux(request: HttpRequest, data: AuditLinuxIn) -> AuditLinuxOut
                 "port": data.port,
                 "username": data.username,
                 "password": password,
-                "patch_script": remediation,
+                "patch_script": remediation, "audit_id": audit_id,
             },
             timeout=_HITL_TTL_SECONDS,
         )
@@ -244,7 +246,7 @@ async def apply_linux_patch(
             pending["port"],
             pending["username"],
             pending["password"],
-            pending["patch_script"],
+            pending["patch_script"], audit_id=pending.get("audit_id"), operator=getattr(request.auth, "username", "maxi"),
         )
     except Exception:
         logger.exception("Fallo inesperado aplicando el parche HITL.")

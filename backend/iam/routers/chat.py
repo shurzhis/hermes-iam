@@ -277,12 +277,39 @@ _CODE_MARKERS = (
 )
 
 
+_SOC_STATUS_PHRASES = (
+    "resumen del panel",
+    "estado del panel",
+    "resumen de seguridad",
+    "estado de seguridad",
+    "ips bloqueadas",
+    "ips baneadas",
+    "ip bloqueada",
+    "ip baneada",
+    "ultimas vulnerabilidades",
+    "vulnerabilidades detectadas",
+    "ultimos hallazgos",
+    "telemetria",
+    "radar",
+    "alertas",
+    "honeytoken",
+)
+
+
+def _is_soc_status_query(normalized: str) -> bool:
+    if any(m in normalized for m in _CODE_MARKERS):
+        return False
+    return any(phrase in normalized for phrase in _SOC_STATUS_PHRASES)
+
+
 def _detect_intent(message: str) -> str:
     """Intención del mensaje. Heurística local; el motor puede refinarla."""
     normalized = _normalize_text(message)
     # Un JWT pegado es un artefacto de auditoría inequívoco.
     if _JWT_RE.search(message):
         return INTENT_AUDIT_CODE
+    if _is_soc_status_query(normalized):
+        return INTENT_CHAT
     if any(word in normalized for word in _CLOUD_WORDS):
         return INTENT_AUDIT_CLOUD
     if any(word in normalized for word in _LINUX_WORDS):

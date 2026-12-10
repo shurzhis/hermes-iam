@@ -13,6 +13,7 @@
  *     («audita el endpoint GET http://…») → POST /api/iam/audit-code {url}
  *  5. palabras clave aws/azure/gcp/nube  → POST /api/iam/audit-cloud (simulado)
  *  6. palabras clave ssh/linux           → POST /api/iam/audit-linux (simulado)
+ *     («ssh real» se reserva a ChatConsole, que usa el endpoint directo)
  *
  * Las órdenes que mencionan el honeytoken/señuelo NO se enrutan aquí: el
  * disparo canónico es el GET directo al señuelo (`mentionsHoneypot` lo
@@ -66,9 +67,23 @@ const CLOUD_GENERIC_RE = /\b(nube|cloud|multi-?nube)\b/i
 
 /** Auditoría de host Linux vía SSH. */
 const SSH_RE = /\b(ssh|linux)\b/i
+const REAL_SSH_RE = /\breal\b/i
 const HOST_RE = /(?:host|servidor)\s+([A-Za-z0-9][A-Za-z0-9.-]*[A-Za-z0-9])/i
-const PORT_RE = /puerto\s+(\d{1,5})/i
+const PORT_RE = /puerto\s+(\d+)(?=\s|$)/i
 const USER_RE = /(?:usuario|user)\s+(\w+)/i
+const SSH_HOST_PATTERN = String.raw`(?:\d{1,3}(?:\.\d{1,3}){3}|localhost|[a-z][a-z0-9.-]*)`
+const COMPACT_SSH_TARGET_RE = new RegExp(
+  String.raw`(?:^|\s)(?:([a-z_][a-z0-9_-]*)@)?(${SSH_HOST_PATTERN})?:(\d+)(?=\s|$)`,
+  'i',
+)
+const COMPACT_SSH_USER_HOST_RE = new RegExp(
+  String.raw`(?:^|\s)([a-z_][a-z0-9_-]*)@(${SSH_HOST_PATTERN})(?=\s|$)`,
+  'i',
+)
+const BARE_REAL_SSH_HOST_RE = new RegExp(
+  String.raw`\breal\s+(${SSH_HOST_PATTERN})(?=\s|$)`,
+  'i',
+)
 
 /** Menciones del señuelo en lenguaje natural. */
 const HONEYPOT_RE = /\b(honeytoken|honeypot|señuelo|senuelo|canario)\b/i
@@ -78,6 +93,51 @@ const SIMULATED_SSH_PASSWORD = 'hermes-simulada'
 const DEFAULT_SSH_HOST = '203.0.113.10'
 const DEFAULT_SSH_PORT = 22
 const DEFAULT_SSH_USER = 'deploy'
+
+/** Destino local de demostración; la contraseña siempre la aporta el operador. */
+export const REAL_SSH_DEFAULTS = {
+  host: '127.0.0.1',
+  port: 2223,
+  username: 'root',
+} as const
+
+export interface RealSshTarget {
+  host: string
+  port: number
+  username: string
+}
+
+/** Solo una mención explícita de «SSH real» puede saltarse el modo simulado. */
+export function isRealSshOrder(message: string): boolean {
+  return SSH_RE.test(message) && REAL_SSH_RE.test(message)
+}
+
+/**
+ * Extrae `root@127.0.0.1:2223`, `127.0.0.1:2223`, `:2223` o la forma en
+ * prosa «host … puerto … usuario …». Nunca extrae contraseñas del chat.
+ */
+export function parseRealSshTarget(message: string): RealSshTarget | null {
+  if (!isRealSshOrder(message)) return null
+  const text = message.trim()
+  const compactTarget = text.match(COMPACT_SSH_TARGET_RE)
+  const compactUserHost = text.match(COMPACT_SSH_USER_HOST_RE)
+  const bareHost = text.match(BARE_REAL_SSH_HOST_RE)
+  const host =
+    text.match(HOST_RE)?.[1] ??
+    compactTarget?.[2] ??
+    compactUserHost?.[2] ??
+    bareHost?.[1] ??
+    REAL_SSH_DEFAULTS.host
+  const username =
+    text.match(USER_RE)?.[1] ??
+    compactTarget?.[1] ??
+    compactUserHost?.[1] ??
+    REAL_SSH_DEFAULTS.username
+  const portText = text.match(PORT_RE)?.[1] ?? compactTarget?.[3]
+  const port = portText === undefined ? REAL_SSH_DEFAULTS.port : Number.parseInt(portText, 10)
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null
+  return { host, port, username }
+}
 
 /** Resultado de una orden resuelta localmente. */
 export interface FallbackAuditResult {
@@ -164,8 +224,11 @@ export async function runFallbackAudit(
     }
   }
 
-  // 6) Auditoría de identidades Linux vía SSH (modo simulado).
+  // 6) Auditoría de identidades Linux vía SSH (modo simulado). Las órdenes
+  //    reales NUNCA se degradan a simuladas: ChatConsole las intercepta y
+  //    llama directamente a audit-linux con la contraseña en memoria.
   if (SSH_RE.test(text)) {
+    if (isRealSshOrder(text)) return null
     const host = text.match(HOST_RE)?.[1] ?? DEFAULT_SSH_HOST
     const portText = text.match(PORT_RE)?.[1]
     const port = portText !== undefined ? Number.parseInt(portText, 10) : DEFAULT_SSH_PORT

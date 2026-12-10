@@ -9,7 +9,14 @@ import {
   toApiErrorMessage,
 } from '../api/client'
 import type { PhishingFileScanResponse } from '../api/client'
-import { mentionsHoneypot, runFallbackAudit } from '../chat/intent'
+import {
+  isRealSshOrder,
+  mentionsHoneypot,
+  parseRealSshTarget,
+  REAL_SSH_DEFAULTS,
+  runFallbackAudit,
+} from '../chat/intent'
+import type { RealSshTarget } from '../chat/intent'
 import type { ChatEntry, ChatRole, SystemTone } from '../chat/types'
 import { formatClock } from '../utils/severity'
 import { buildSpokenText, useHermesVoice } from '../hooks/useHermesVoice'
@@ -210,7 +217,13 @@ interface Suggestion {
   /** Orden que se vuelca al compositor; vacío = acción directa. */
   order?: string
   /** Acción directa en lugar de llenar el compositor. */
-  action?: 'honeypot' | 'honeypot-info' | 'api-form' | 'scan-gmail' | 'scan-file'
+  action?:
+    | 'honeypot'
+    | 'honeypot-info'
+    | 'api-form'
+    | 'scan-gmail'
+    | 'scan-file'
+    | 'ssh-real'
 }
 
 const SUGGESTIONS: readonly Suggestion[] = [
@@ -240,6 +253,7 @@ const SUGGESTIONS: readonly Suggestion[] = [
     label: 'auditar linux ssh',
     order: 'audita por SSH el host 203.0.113.10 puerto 22 usuario deploy (modo simulado)',
   },
+  { id: 'ssh-real', label: 'auditar ssh real :2223', action: 'ssh-real' },
   { id: 'code', label: 'auditar código backend', order: CODE_TEMPLATE },
   { id: 'api', label: 'auditar api / endpoint', action: 'api-form' },
   { id: 'gmail', label: '[📧 escanear gmail]', action: 'scan-gmail' },
@@ -281,11 +295,18 @@ export default function ChatConsole({ token, onLoginSuccess, onLogout }: ChatCon
   const [thinking, setThinking] = useState(false)
   /** Mini-selector "auditar api / endpoint" desplegado (ApiSelect). */
   const [apiFormOpen, setApiFormOpen] = useState(false)
+  /** Objetivo SSH real y secreto efímero: SOLO estado en memoria, jamás storage. */
+  const [sshPanelOpen, setSshPanelOpen] = useState(false)
+  const [sshHost, setSshHost] = useState<string>(REAL_SSH_DEFAULTS.host)
+  const [sshPort, setSshPort] = useState<string>(String(REAL_SSH_DEFAULTS.port))
+  const [sshUsername, setSshUsername] = useState<string>(REAL_SSH_DEFAULTS.username)
+  const [sshPassword, setSshPassword] = useState('')
   /** Modal de análisis de correos Gmail (POST /security/phishing/scan-gmail). */
   const [gmailPanelOpen, setGmailPanelOpen] = useState(false)
   const nextIdRef = useRef(WELCOME_COUNT)
   const transcriptRef = useRef<HTMLDivElement | null>(null)
   const composerRef = useRef<HTMLTextAreaElement | null>(null)
+  const sshPasswordRef = useRef<HTMLInputElement | null>(null)
   /** Selector oculto de "🧬 analizar archivo" (POST /security/phishing/scan-file). */
   const fileInputRef = useRef<HTMLInputElement | null>(null)
   /** Última orden auditada: contexto para re-auditar tras un parche. */
@@ -568,6 +589,81 @@ ${data.remediation.trim()}`, {
     }
   }
 
+  /** Enfoca el único campo donde se admite la contraseña SSH real. */
+  function focusRealSshPassword(): void {
+    requestAnimationFrame(() => sshPasswordRef.current?.focus())
+  }
+
+  function syncRealSshTarget(target: RealSshTarget): void {
+    setSshHost(target.host)
+    setSshPort(String(target.port))
+    setSshUsername(target.username)
+  }
+
+  function openRealSshPanel(target?: RealSshTarget): void {
+    if (target !== undefined) syncRealSshTarget(target)
+    setSshPanelOpen(true)
+    focusRealSshPassword()
+  }
+
+  /**
+   * Auditoría SSH real: evita POST /chat deliberadamente para que ningún
+   * clasificador pueda convertir la orden en una respuesta sin HITL. El
+   * objeto de evaluación se conserva íntegro para EvaluationView.
+   */
+  async function runRealSshAudit(target: RealSshTarget): Promise<void> {
+    if (sshPassword.length === 0) {
+      openRealSshPanel(target)
+      addEntry(
+        'system',
+        `SSH REAL ${target.username}@${target.host}:${target.port} preparado · ` +
+          'introduce la contraseña en el panel SSH para ejecutar; no se envió ninguna auditoría.',
+        { tone: 'warn' },
+      )
+      voice.speak('')
+      return
+    }
+
+    // Una remediación HITL jamás debe reutilizar la última orden genérica.
+    lastOrderRef.current = null
+    setSshPanelOpen(false)
+    setThinking(true)
+    addEntry(
+      'system',
+      `conectando SSH REAL ${target.username}@${target.host}:${target.port} → ` +
+        'POST /api/iam/audit-linux · simulated:false…',
+      { tone: 'warn' },
+    )
+    try {
+      const evaluation = await hermesApi.auditLinux(
+        {
+          host: target.host,
+          port: target.port,
+          username: target.username,
+          password: sshPassword,
+          simulated: false,
+        },
+        { token },
+      )
+      const diagnosis =
+        typeof evaluation.ai_diagnosis === 'string' ? evaluation.ai_diagnosis.trim() : ''
+      const reply =
+        diagnosis.length > 0
+          ? diagnosis
+          : 'auditoría SSH real completada; revisa la evaluación y su confirmación HITL.'
+      addEntry('hermes', reply, {
+        evaluation,
+        eventLabel: 'LINUX_AUDIT · SSH REAL',
+      })
+      voice.speak(buildSpokenText(reply, evaluation))
+    } catch (cause) {
+      addEntry('system', toApiErrorMessage(cause), { tone: 'err' })
+      voice.speak('')
+    } finally {
+      setThinking(false)
+    }
+  }
+
   /**
    * Un turno del copiloto: POST /chat + render de {reply, evaluation}.
    * Sin línea de operador (la añade quien llama: compositor, mini-selector
@@ -642,6 +738,22 @@ ${data.remediation.trim()}`, {
       await exportReportPdf()
       return
     }
+    if (isRealSshOrder(text)) {
+      const target = parseRealSshTarget(text)
+      if (target === null) {
+        addEntry(
+          'system',
+          'objetivo SSH real inválido · usa «auditar ssh real 127.0.0.1:2223» ' +
+            'o «ssh real root@127.0.0.1:2223» (puerto 1-65535).',
+          { tone: 'err' },
+        )
+        voice.speak('')
+        return
+      }
+      syncRealSshTarget(target)
+      await runRealSshAudit(target)
+      return
+    }
     await runChatTurn(text)
   }
 
@@ -675,6 +787,15 @@ ${data.remediation.trim()}`, {
    * (`receipt_path` / `receipt_content`) del host endurecido.
    */
   async function confirmHitl(approvalId: string, approved: boolean): Promise<void> {
+    if (!token) {
+      const message =
+        'aprobación HITL no enviada: inicia sesión arriba en LoginBar para firmar la ' +
+        'aprobación con tu JWT; después podrás reintentar desde la misma tarjeta.'
+      addEntry('system', message, { tone: 'warn' })
+      voice.speak(buildSpokenText(message))
+      // EvaluationView mantiene los botones activos para reintentar tras login.
+      throw new Error(message)
+    }
     addEntry(
       'system',
       approved
@@ -693,22 +814,37 @@ ${data.remediation.trim()}`, {
         const receiptPath =
           typeof result.receipt_path === 'string' && result.receipt_path.trim().length > 0
             ? result.receipt_path
-            : '/tmp/hermes_hardening_ready.txt'
+            : '/tmp/hermes_hitl_proof.txt'
         const receiptContent =
           typeof result.receipt_content === 'string' ? result.receipt_content : ''
-        addEntry('system', `STATUS: APPLIED · parche aplicado por SSH`, { tone: 'ok' })
+        const spokenReply = typeof result.spoken_reply === 'string' ? result.spoken_reply : ''
+        // Un único bloque permanente: no se reaudita ni se sustituye el recibo.
         addEntry(
           'system',
           [
+            '✓ REMEDIACIÓN HUMAN-IN-THE-LOOP APLICADA',
+            'STATUS: APPLIED',
             `recibo: ${receiptPath}`,
             '',
+            `----- ${receiptPath} -----`,
             receiptContent.length > 0
               ? receiptContent
               : '(el backend no devolvió receipt_content)',
+            '----- fin del recibo -----',
+            '',
+            `spoken_reply: ${spokenReply.trim().length > 0 ? spokenReply : '(no disponible)'}`,
           ].join('\n'),
-          { tone: receiptContent.length > 0 ? 'ok' : 'warn' },
+          { tone: 'ok', eventLabel: 'HITL · APPLIED' },
         )
-        voice.speak(buildSpokenText(`parche aplicado. recibo en ${receiptPath}`))
+        // Defensa adicional: ni una reauditoría posterior reutiliza el secreto.
+        setSshPassword('')
+        voice.speak(
+          buildSpokenText(
+            spokenReply.trim().length > 0
+              ? spokenReply
+              : `Parche SSH aplicado. Recibo HITL disponible en ${receiptPath}.`,
+          ),
+        )
         return
       }
 
@@ -805,6 +941,27 @@ ${data.remediation.trim()}`, {
     void handleSend()
   }
 
+  function handleRealSshSubmit(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault()
+    const host = sshHost.trim()
+    const username = sshUsername.trim()
+    const port = Number(sshPort)
+    const validTarget =
+      /^[A-Za-z0-9.-]+$/.test(host) &&
+      /^[A-Za-z_][A-Za-z0-9_-]*$/.test(username) &&
+      Number.isInteger(port) &&
+      port >= 1 &&
+      port <= 65535
+    if (!validTarget) {
+      addEntry('system', 'objetivo SSH inválido: revisa host, usuario y puerto (1-65535).', {
+        tone: 'err',
+      })
+      return
+    }
+    // El secreto nunca forma parte de la orden ni del transcript.
+    void sendChatOrder(`auditar ssh real ${username}@${host}:${port}`)
+  }
+
   function handleSuggestion(suggestion: Suggestion): void {
     if (suggestion.order !== undefined) {
       setComposer(suggestion.order)
@@ -822,6 +979,12 @@ ${data.remediation.trim()}`, {
     }
     if (suggestion.action === 'api-form') {
       setApiFormOpen((open) => !open)
+      return
+    }
+    if (suggestion.action === 'ssh-real') {
+      const opening = !sshPanelOpen
+      setSshPanelOpen(opening)
+      if (opening) focusRealSshPassword()
       return
     }
     if (suggestion.action === 'scan-gmail') {
@@ -882,7 +1045,10 @@ ${data.remediation.trim()}`, {
         <LoginBar
           token={token}
           onLoginSuccess={onLoginSuccess}
-          onLogout={onLogout}
+          onLogout={() => {
+            setSshPassword('')
+            onLogout()
+          }}
           onNote={handleNote}
         />
       </header>
@@ -914,6 +1080,94 @@ ${data.remediation.trim()}`, {
             </button>
           ))}
         </div>
+        {sshPanelOpen && (
+          <form
+            className="ssh-real-panel"
+            aria-label="Objetivo de auditoría SSH real"
+            autoComplete="off"
+            onSubmit={handleRealSshSubmit}
+            style={{
+              display: 'flex',
+              flexWrap: 'wrap',
+              gap: '0.5rem',
+              alignItems: 'flex-end',
+              marginBottom: '0.6rem',
+            }}
+          >
+            <div style={{ flexBasis: '100%' }}>
+              <strong>SSH REAL · simulated:false</strong>
+              <p className="panel__sub">
+                La contraseña vive solo en memoria; nunca se escribe en el chat ni se persiste en
+                localStorage/sessionStorage.
+              </p>
+            </div>
+            <label style={{ display: 'grid', gap: '0.2rem', flex: '1 1 10rem' }}>
+              Host
+              <input
+                value={sshHost}
+                onChange={(event) => setSshHost(event.target.value)}
+                autoCapitalize="none"
+                spellCheck={false}
+                required
+              />
+            </label>
+            <label style={{ display: 'grid', gap: '0.2rem', flex: '0 1 6rem' }}>
+              Puerto
+              <input
+                type="number"
+                min={1}
+                max={65535}
+                inputMode="numeric"
+                value={sshPort}
+                onChange={(event) => setSshPort(event.target.value)}
+                required
+              />
+            </label>
+            <label style={{ display: 'grid', gap: '0.2rem', flex: '0 1 8rem' }}>
+              Usuario
+              <input
+                value={sshUsername}
+                onChange={(event) => setSshUsername(event.target.value)}
+                autoCapitalize="none"
+                spellCheck={false}
+                required
+              />
+            </label>
+            <label style={{ display: 'grid', gap: '0.2rem', flex: '1 1 12rem' }}>
+              Contraseña SSH
+              <input
+                ref={sshPasswordRef}
+                type="password"
+                value={sshPassword}
+                onChange={(event) => setSshPassword(event.target.value)}
+                autoComplete="off"
+                data-1p-ignore
+                data-lpignore="true"
+                required
+              />
+            </label>
+            <button type="submit" className="btn btn--primary" disabled={thinking}>
+              {thinking ? 'auditando…' : 'auditar SSH real'}
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => {
+                setSshPassword('')
+                focusRealSshPassword()
+              }}
+            >
+              limpiar secreto
+            </button>
+            <button
+              type="button"
+              className="btn btn--ghost"
+              onClick={() => setSshPanelOpen(false)}
+            >
+              cerrar
+            </button>
+          </form>
+        )}
         <input
           ref={fileInputRef}
           type="file"

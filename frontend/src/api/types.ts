@@ -127,8 +127,8 @@ export interface AuditLinuxPayload {
   port: number
   username: string
   /**
-   * Credencial temporal: existe SOLO en memoria durante la petición
-   * (nunca localStorage/sessionStorage — skill react-purple-telemetry).
+   * Credencial temporal: existe SOLO en el estado en memoria de la sesión
+   * y en esta petición (nunca localStorage/sessionStorage ni código fuente).
    */
   password: string
   simulated: boolean
@@ -154,6 +154,8 @@ export interface HitlApplyPatchResponse {
   status?: string | null
   receipt_path?: string | null
   receipt_content?: string | null
+  /** Locución real del backend: se imprime en el transcript y se reproduce por TTS. */
+  spoken_reply?: string | null
   [key: string]: unknown
 }
 

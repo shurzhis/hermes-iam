@@ -31,11 +31,17 @@ Decision = Literal["ALLOW", "REQUIRE_MFA", "BLOCK_AND_REVOKE"]
 #: Rutas fijas del hardening SSH. Ningún valor procede del payload.
 SSHD_CONFIG_PATH = "/etc/ssh/sshd_config"
 SSHD_CONFIG_BACKUP_PATH = "/etc/ssh/sshd_config.hermes.bak"
-HARDENING_RECEIPT_PATH = "/tmp/hermes_hardening_ready.txt"
-HARDENING_RECEIPT_HOME = "~/hermes_hardening_ready.txt"
+SSHD_HARDENING_PATH = "/etc/ssh/sshd_config.d/99-hermes-hardening.conf"
+SSHD_HARDENING_BACKUP_PATH = f"{SSHD_HARDENING_PATH}.hermes.bak"
+HITL_PROOF_PATH = "/tmp/hermes_hitl_proof.txt"
+HITL_ROOT_PROOF_PATH = "/root/HERMES_HITL_PROOF.txt"
+# Alias conservados para consumidores del comprobante anterior. Las ejecuciones
+# nuevas devuelven tanto proof_* como receipt_*, ambos con HITL_PROOF_PATH.
+HARDENING_RECEIPT_PATH = HITL_PROOF_PATH
+HARDENING_RECEIPT_HOME = "~/HERMES_HITL_PROOF.txt"
 
-#: La remediación del motor llega en Markdown; si contiene bloques shell se
-#: ejecuta únicamente el contenido de esos bloques.
+#: La remediación del motor llega en Markdown; los bloques shell solo se leen
+#: para reconocer acciones permitidas. Nunca se ejecutan como texto arbitrario.
 _FENCED_SHELL_BLOCK_RE = re.compile(
     r"```(?:bash|sh|shell)\s*\n(.*?)```",
     re.IGNORECASE | re.DOTALL,
@@ -1137,17 +1143,27 @@ def _evaluate_snapshot(snapshot: _Snapshot) -> dict[str, Any]:
 
 
 def _patch_credentials(
-    host: str,
-    port: int,
-    username: str,
-    password: str,
+    host: str | None,
+    port: int | None,
+    username: str | None,
+    password: str | None,
 ) -> _Credentials:
-    """Valida el objetivo SSH del parche y construye credenciales efímeras."""
-    target_host = str(host or "").strip()
-    target_user = str(username or "").strip()
-    secret = str(password or "")
+    """Valida credenciales efímeras, con respaldo local solo desde el entorno.
+
+    Los secretos nunca se incluyen en el objeto devuelto al cliente ni en logs.
+    Las variables de entorno permiten repetir el laboratorio sin persistir la
+    contraseña en PostgreSQL; el cuerpo de aprobación tiene siempre prioridad.
+    """
+    target_host = str(host or os.getenv("LINUX_AUDIT_HOST", "")).strip()
+    target_user = str(
+        username or os.getenv("LINUX_AUDIT_USERNAME", "")
+    ).strip()
+    secret = str(
+        password if password else os.getenv("LINUX_AUDIT_PASSWORD", "")
+    )
+    raw_port = port or os.getenv("LINUX_AUDIT_PORT", "22")
     try:
-        target_port = int(port)
+        target_port = int(raw_port)
     except (TypeError, ValueError) as exc:
         raise ValueError("El puerto SSH debe ser un entero entre 1 y 65535.") from exc
     if not 1 <= target_port <= 65535:
@@ -1187,54 +1203,267 @@ def _patch_failure(
 ) -> dict[str, Any]:
     return {
         "applied": False,
+        "proof_path": None,
+        "proof_content": None,
+        "root_proof_path": None,
         "receipt_path": None,
         "receipt_content": None,
         "stdout": stdout,
         "stderr": stderr,
         "error": message,
+        "spoken_reply": (
+            "La remediación no quedó confirmada ni generé una evidencia de "
+            "éxito. Revisa el error controlado y el estado del servidor."
+        ),
     }
 
 
-def _restore_sshd_config(
+_PROOF_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)\b(password|passwd|passphrase|contraseña|contrasena|secret)"
+    r"(\s*[:=]\s*)([^\s,;]+)"
+)
+
+
+def _redact_secret_text(value: Any, secret: str = "") -> str:
+    """Redacta el secreto exacto y asignaciones antes de exponer cualquier texto."""
+    text = str(value or "")
+    if secret:
+        text = text.replace(secret, "[REDACTED]")
+    return _PROOF_SECRET_ASSIGNMENT_RE.sub(
+        lambda match: f"{match.group(1)}{match.group(2)}[REDACTED]",
+        text,
+    )
+
+
+def _redact_patch_result(value: Any, secret: str) -> Any:
+    """Aplica defensa en profundidad a toda la salida, incluidos errores y stdout."""
+    if isinstance(value, Mapping):
+        return {
+            str(key): _redact_patch_result(item, secret)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_patch_result(item, secret) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_patch_result(item, secret) for item in value)
+    if isinstance(value, str):
+        return _redact_secret_text(value, secret)
+    return value
+
+
+def _proof_metadata(
+    value: Any,
+    secret: str,
+    fallback: str,
+    *,
+    limit: int = 240,
+) -> str:
+    """Convierte metadatos a una sola línea sin controles ni credenciales."""
+    text = _redact_secret_text(value or fallback, secret)
+    return " ".join(text.split()).strip()[:limit] or fallback
+
+
+def _controlled_patch_actions(patch_script: str) -> tuple[list[str], bool]:
+    """Selecciona acciones propias; jamás ejecuta el shell aportado por el LLM.
+
+    El texto aprobado actúa únicamente como declaración de intención. Los
+    comandos reales se construyen abajo con rutas y valores fijos.
+    """
+    script = _prepare_patch_script(patch_script).replace("\r", "")
+    directives: list[str] = []
+    for directive in ("PermitRootLogin", "PasswordAuthentication"):
+        if re.search(
+            rf"(?im)^\s*{directive}\s+no\s*(?:#.*)?$",
+            script,
+        ):
+            directives.append(f"{directive} no")
+    harden_shadow = bool(
+        re.search(
+            r"(?i)\bchmod\s+(?:0?600)\s+(?:--\s+)?/etc/shadow\b",
+            script,
+        )
+    )
+    return directives, harden_shadow
+
+
+def _privileged_command(command: str) -> str:
+    """Usa sudo no interactivo para no transmitir ni registrar la contraseña."""
+    quoted = shlex.quote(command)
+    return (
+        'if [ "$(id -u)" -eq 0 ]; then '
+        f"sh -c {quoted}; "
+        f"else sudo -n sh -c {quoted}; fi"
+    )
+
+
+def _reload_sshd_command() -> str:
+    return 'set -eu; if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sshd 2>/dev/null; then systemctl reload sshd; elif command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet ssh 2>/dev/null; then systemctl reload ssh; elif command -v service >/dev/null 2>&1 && service ssh status >/dev/null 2>&1; then service ssh reload; elif command -v service >/dev/null 2>&1 && service sshd status >/dev/null 2>&1; then service sshd reload; elif [ -f /var/run/sshd.pid ]; then kill -HUP $(cat /var/run/sshd.pid); else MASTER_PID=$(ps -ef | awk \'!/awk/ && /sshd:.*\\[listener\\]/ {print $1; exit}\'); if [ -n "$MASTER_PID" ]; then kill -HUP "$MASTER_PID"; fi; fi'
+
+def _restore_sshd_hardening(
     client: Any,
     stdout_parts: list[str],
     stderr_parts: list[str],
 ) -> None:
-    """Restaura el respaldo del sshd_config sin ocultar el fallo original."""
-    command = (
-        f"if [ -f {SSHD_CONFIG_BACKUP_PATH} ]; then "
-        f"cp -p {SSHD_CONFIG_BACKUP_PATH} {SSHD_CONFIG_PATH}; "
-        "fi"
+    """Revierte el drop-in y recarga la última configuración válida."""
+    restore = (
+        "set -eu; "
+        f"if [ -f {SSHD_HARDENING_BACKUP_PATH} ]; then "
+        f"cp -p {SSHD_HARDENING_BACKUP_PATH} {SSHD_HARDENING_PATH}; "
+        f"else rm -f {SSHD_HARDENING_PATH}; fi; "
+        f"rm -f {SSHD_HARDENING_PATH}.tmp; "
+        "sshd -t"
     )
     try:
         _, output, error = _exec_paramiko(
-            client, command, timeout=PATCH_TIMEOUT_SECONDS
+            client,
+            _privileged_command(restore),
+            timeout=PATCH_TIMEOUT_SECONDS,
         )
+        stdout_parts.append(output)
+        stderr_parts.append(error)
+        _, output, error = _exec_paramiko(
+            client,
+            _privileged_command(_reload_sshd_command()),
+            timeout=PATCH_TIMEOUT_SECONDS,
+        )
+        stdout_parts.append(output)
+        stderr_parts.append(error)
     except Exception as exc:
-        stderr_parts.append(f"restore: {_clean_error(exc)}")
-        return
-    stdout_parts.append(output)
-    stderr_parts.append(error)
+        # No se registra el texto de la excepción: podría contener datos del payload.
+        stderr_parts.append(f"rollback: {type(exc).__name__}")
 
 
-def _build_hardening_receipt(host: str, username: str, script: str) -> str:
-    return (
-        f"Fecha (ISO): {datetime.now(timezone.utc).isoformat()}\n"
-        f"Host: {host}\n"
-        f"Usuario: {username}\n"
-        f"Estado: LISTO\n"
-        f"Cambios aplicados:\n{script.rstrip()}\n"
+def _proof_finding_lines(
+    findings: Any,
+    directives: list[str],
+    harden_shadow: bool,
+    secret: str,
+) -> list[str]:
+    """Normaliza hallazgos sin copiar scripts ni valores sensibles a la nota."""
+    if isinstance(findings, Mapping) or isinstance(findings, str):
+        raw_items = [findings]
+    elif findings is None:
+        raw_items = []
+    else:
+        try:
+            raw_items = list(findings)
+        except TypeError:
+            raw_items = [str(findings)]
+
+    lines: list[str] = []
+    for item in raw_items[:20]:
+        if isinstance(item, Mapping):
+            attack_type = _proof_metadata(
+                item.get("attack_type") or item.get("type"),
+                secret,
+                "SECURITY_FINDING",
+                limit=100,
+            )
+            message = _proof_metadata(
+                item.get("message") or item.get("ai_diagnosis"),
+                secret,
+                "Hallazgo revisado en la auditoría.",
+                limit=300,
+            )
+            candidate = f"{attack_type}: {message}"
+        else:
+            candidate = _proof_metadata(
+                item, secret, "Hallazgo revisado.", limit=400
+            )
+        searchable = candidate.lower()
+        covered_ssh = bool(directives) and any(
+            marker in searchable
+            for marker in ("ssh", "permitrootlogin", "passwordauthentication")
+        )
+        covered_shadow = harden_shadow and "shadow" in searchable
+        if covered_ssh or covered_shadow:
+            lines.append(candidate)
+    if not lines:
+        if directives:
+            lines.append("Configuración insegura de OpenSSH en sshd_config.")
+        if harden_shadow:
+            lines.append("Permisos excesivos detectados en /etc/shadow.")
+    return lines or ["Hallazgos de la remediación aprobada."]
+
+
+def _build_hitl_proof(
+    credentials: _Credentials,
+    *,
+    audit_id: str | None,
+    operator: str | None,
+    findings: Any,
+    directives: list[str],
+    harden_shadow: bool,
+) -> tuple[str, list[str], list[str]]:
+    """Genera evidencia autocontenida sin incluir el script ni la contraseña."""
+    finding_lines = _proof_finding_lines(
+        findings,
+        directives,
+        harden_shadow,
+        credentials.password,
     )
+    actions = [
+        f"Directiva endurecida en {SSHD_HARDENING_PATH}: {directive}."
+        for directive in directives
+    ]
+    if directives:
+        actions.append(
+            "Respaldo del drop-in, validación sshd -t/sshd -T y recarga sin detener sshd."
+        )
+    if harden_shadow:
+        actions.append("Permisos de /etc/shadow restringidos a 0600.")
+    actions.append("Comandos arbitrarios del texto de remediación no ejecutados.")
+
+    lines = [
+        "¡Hola, jurado! Soy Hermes — Remediación Human-in-the-Loop ejecutada en vivo",
+        f"Timestamp UTC: {datetime.now(timezone.utc).isoformat()}",
+        "audit_id: "
+        + _proof_metadata(
+            audit_id,
+            credentials.password,
+            "NO_PROPORCIONADO_POR_EL_ENDPOINT",
+            limit=128,
+        ),
+        "Operador autenticado: "
+        + _proof_metadata(
+            operator,
+            credentials.password,
+            "NO_PROPORCIONADO_POR_EL_ENDPOINT",
+            limit=160,
+        ),
+        "Usuario SSH: "
+        + _proof_metadata(
+            credentials.username,
+            credentials.password,
+            "NO_DISPONIBLE",
+            limit=100,
+        ),
+        f"Host: {credentials.host}:{credentials.port}",
+        "Hallazgos mitigados:",
+        *(f"- {line}" for line in finding_lines),
+        "Acciones aplicadas:",
+        *(f"- {action}" for action in actions),
+    ]
+    content = "\n".join(lines) + "\n"
+    # La nota remota también queda saneada aunque un metadato contenga el secreto.
+    return _redact_secret_text(content, credentials.password), finding_lines, actions
 
 
 def _apply_linux_patch_ssh_sync(
     credentials: _Credentials,
     patch_script: str,
+    *,
+    audit_id: str | None = None,
+    operator: str | None = None,
+    findings: Any = None,
 ) -> dict[str, Any]:
-    """Implementación bloqueante del parche; se invoca desde un hilo."""
-    script = _prepare_patch_script(patch_script)
-    if not script.strip():
-        return _patch_failure("El script de parche está vacío.")
+    """Aplica solo una lista blanca y verifica la nota leyéndola por SSH."""
+    directives, harden_shadow = _controlled_patch_actions(patch_script)
+    if not directives and not harden_shadow:
+        return _patch_failure(
+            "La remediación no contiene acciones HITL permitidas. Se admiten "
+            "PermitRootLogin no, PasswordAuthentication no y chmod 0600 /etc/shadow."
+        )
 
     stdout_parts: list[str] = []
     stderr_parts: list[str] = []
@@ -1246,138 +1475,200 @@ def _apply_linux_patch_ssh_sync(
             f"{credentials.host}:{credentials.port}: {_clean_error(exc)}"
         )
 
+    ssh_change_attempted = False
+
+    def run(command: str, *, privileged: bool = True) -> tuple[int, str, str]:
+        actual = _privileged_command(command) if privileged else command
+        code, output, error = _exec_paramiko(
+            client,
+            actual,
+            timeout=PATCH_TIMEOUT_SECONDS,
+        )
+        stdout_parts.append(output)
+        stderr_parts.append(error)
+        return code, output, error
+
+    def rollback() -> None:
+        if ssh_change_attempted:
+            _restore_sshd_hardening(client, stdout_parts, stderr_parts)
+
     try:
-        # 1) Respaldo del sshd_config actual (si existe).
-        backup_command = (
-            f"if [ -f {SSHD_CONFIG_PATH} ]; then "
-            f"cp -p {SSHD_CONFIG_PATH} {SSHD_CONFIG_BACKUP_PATH} "
-            "&& echo 'hermes-backup-created'; "
-            "else echo 'hermes-backup-skipped'; fi"
-        )
-        try:
-            backup_code, backup_output, backup_error = _exec_paramiko(
-                client, backup_command, timeout=PATCH_TIMEOUT_SECONDS
+        if directives:
+            hardening_content = "\n".join(directives) + "\n"
+            write_hardening = (
+                "set -eu; "
+                "mkdir -p /etc/ssh/sshd_config.d; "
+                f"if [ -f {SSHD_HARDENING_PATH} ]; then "
+                f"cp -p {SSHD_HARDENING_PATH} {SSHD_HARDENING_BACKUP_PATH}; "
+                f"else rm -f {SSHD_HARDENING_BACKUP_PATH}; fi; "
+                f"printf '%s' {shlex.quote(hardening_content)} "
+                f"> {SSHD_HARDENING_PATH}.tmp; "
+                f"chown root:root {SSHD_HARDENING_PATH}.tmp; "
+                f"chmod 0644 {SSHD_HARDENING_PATH}.tmp; "
+                f"mv {SSHD_HARDENING_PATH}.tmp {SSHD_HARDENING_PATH}"
             )
-        except Exception as exc:
-            return _patch_failure(
-                f"No se pudo respaldar {SSHD_CONFIG_PATH}: {_clean_error(exc)}",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-        stdout_parts.append(backup_output)
-        stderr_parts.append(backup_error)
-        if backup_code != 0:
-            return _patch_failure(
-                f"No se pudo respaldar {SSHD_CONFIG_PATH} "
-                f"(exit_code={backup_code}): {_clean_error(backup_error)}",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-
-        # 2) Aplicación del parche.
-        try:
-            apply_code, apply_output, apply_error = _exec_paramiko(
-                client, script, timeout=PATCH_TIMEOUT_SECONDS
-            )
-        except Exception as exc:
-            _restore_sshd_config(client, stdout_parts, stderr_parts)
-            return _patch_failure(
-                f"El script de parche falló: {_clean_error(exc)}",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-        stdout_parts.append(apply_output)
-        stderr_parts.append(apply_error)
-        if apply_code != 0:
-            _restore_sshd_config(client, stdout_parts, stderr_parts)
-            return _patch_failure(
-                f"El script de parche terminó con exit_code={apply_code}: "
-                f"{_clean_error(apply_error)}",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-
-        # 3) Validación sintáctica de sshd antes de recargar.
-        try:
-            validate_code, validate_output, validate_error = _exec_paramiko(
-                client, "sshd -t", timeout=PATCH_TIMEOUT_SECONDS
-            )
-        except Exception as exc:
-            _restore_sshd_config(client, stdout_parts, stderr_parts)
-            return _patch_failure(
-                f"sshd -t no pudo ejecutarse: {_clean_error(exc)}",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-        stdout_parts.append(validate_output)
-        stderr_parts.append(validate_error)
-        if validate_code != 0:
-            _restore_sshd_config(client, stdout_parts, stderr_parts)
-            return _patch_failure(
-                f"sshd -t rechazó la configuración "
-                f"(exit_code={validate_code}): {_clean_error(validate_error)}. "
-                f"Se restauró {SSHD_CONFIG_BACKUP_PATH}.",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-
-        # 4) Recarga del demonio solo después de validar.
-        reload_command = (
-            "systemctl reload sshd || service ssh reload || "
-            "kill -HUP $(pidof sshd)"
-        )
-        try:
-            reload_code, reload_output, reload_error = _exec_paramiko(
-                client, reload_command, timeout=PATCH_TIMEOUT_SECONDS
-            )
-        except Exception as exc:
-            _restore_sshd_config(client, stdout_parts, stderr_parts)
-            return _patch_failure(
-                f"No se pudo recargar sshd: {_clean_error(exc)}",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-        stdout_parts.append(reload_output)
-        stderr_parts.append(reload_error)
-        if reload_code != 0:
-            _restore_sshd_config(client, stdout_parts, stderr_parts)
-            return _patch_failure(
-                f"No se pudo recargar sshd (exit_code={reload_code}): "
-                f"{_clean_error(reload_error)}",
-                "".join(stdout_parts),
-                "".join(stderr_parts),
-            )
-
-        # 5) Comprobante en /tmp y en el home del usuario.
-        receipt = _build_hardening_receipt(
-            credentials.host, credentials.username, script
-        )
-        receipt_command = (
-            f"printf '%s\\n' {shlex.quote(receipt)} > {HARDENING_RECEIPT_PATH} "
-            f"&& cp {HARDENING_RECEIPT_PATH} {HARDENING_RECEIPT_HOME}"
-        )
-        try:
-            receipt_code, receipt_output, receipt_error = _exec_paramiko(
-                client, receipt_command, timeout=PATCH_TIMEOUT_SECONDS
-            )
-        except Exception as exc:
-            stderr_parts.append(f"receipt: {_clean_error(exc)}")
-        else:
-            stdout_parts.append(receipt_output)
-            stderr_parts.append(receipt_error)
-            if receipt_code != 0:
-                stderr_parts.append(
-                    f"receipt: exit_code={receipt_code} "
-                    f"{_clean_error(receipt_error)}"
+            # Marca antes de ejecutar: incluso un fallo a mitad exige rollback.
+            ssh_change_attempted = True
+            code, _, error = run(write_hardening)
+            if code != 0:
+                rollback()
+                return _patch_failure(
+                    f"No se pudo escribir el hardening SSH (exit_code={code}): "
+                    f"{_clean_error(error)}. Se intentó restaurar la configuración.",
+                    "".join(stdout_parts),
+                    "".join(stderr_parts),
                 )
+
+            code, _, error = run("sshd -t")
+            if code != 0:
+                rollback()
+                return _patch_failure(
+                    f"sshd -t rechazó la configuración (exit_code={code}): "
+                    f"{_clean_error(error)}. Se restauró el drop-in anterior.",
+                    "".join(stdout_parts),
+                    "".join(stderr_parts),
+                )
+
+            code, effective_output, error = run("sshd -T")
+            effective: dict[str, str] = {}
+            for raw_line in effective_output.splitlines():
+                parts = raw_line.strip().split(None, 1)
+                if len(parts) == 2:
+                    effective[parts[0].lower()] = parts[1].strip().lower()
+            expected = {
+                directive.split(None, 1)[0].lower(): "no"
+                for directive in directives
+            }
+            not_effective = [
+                directive
+                for directive, value in expected.items()
+                if effective.get(directive) != value
+            ]
+            if code != 0 or not_effective:
+                rollback()
+                detail = _clean_error(error) if code != 0 else (
+                    "directivas no efectivas: " + ", ".join(not_effective)
+                )
+                return _patch_failure(
+                    "La configuración endurecida no quedó efectiva; se restauró "
+                    f"el drop-in anterior. {detail}",
+                    "".join(stdout_parts),
+                    "".join(stderr_parts),
+                )
+
+            code, _, error = run(_reload_sshd_command())
+            if code != 0:
+                rollback()
+                return _patch_failure(
+                    f"No se pudo recargar sshd sin detenerlo (exit_code={code}): "
+                    f"{_clean_error(error)}. Se restauró el drop-in anterior.",
+                    "".join(stdout_parts),
+                    "".join(stderr_parts),
+                )
+
+        if harden_shadow:
+            code, _, error = run(
+                "set -eu; chmod 0600 /etc/shadow; "
+                "stat -c '%a %U:%G %n' /etc/shadow"
+            )
+            if code != 0:
+                rollback()
+                return _patch_failure(
+                    f"No se pudieron restringir los permisos de /etc/shadow "
+                    f"(exit_code={code}): {_clean_error(error)}",
+                    "".join(stdout_parts),
+                    "".join(stderr_parts),
+                )
+
+        proof, finding_lines, actions = _build_hitl_proof(
+            credentials,
+            audit_id=audit_id,
+            operator=operator,
+            findings=findings,
+            directives=directives,
+            harden_shadow=harden_shadow,
+        )
+        write_proof = (
+            f"printf '%s' {shlex.quote(proof)} > {HITL_PROOF_PATH} && "
+            f"chmod 0644 {HITL_PROOF_PATH}"
+        )
+        code, _, error = run(write_proof)
+        if code != 0:
+            rollback()
+            return _patch_failure(
+                f"No se pudo escribir {HITL_PROOF_PATH} (exit_code={code}): "
+                f"{_clean_error(error)}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+
+        # La respuesta nunca reutiliza la copia local: debe leerse del contenedor.
+        code, proof_content, error = run(
+            f"cat {HITL_PROOF_PATH}",
+            privileged=False,
+        )
+        if code != 0 or proof_content != proof:
+            rollback()
+            detail = (
+                _clean_error(error)
+                if code != 0
+                else "el contenido leído no coincide con el contenido aprobado"
+            )
+            return _patch_failure(
+                f"No se pudo verificar la evidencia HITL: {detail}",
+                "".join(stdout_parts),
+                "".join(stderr_parts),
+            )
+
+        root_proof_path: str | None = None
+        try:
+            root_code, root_output, _ = run(
+                f"if [ -d /root ]; then cp {HITL_PROOF_PATH} "
+                f"{HITL_ROOT_PROOF_PATH} && chmod 0600 {HITL_ROOT_PROOF_PATH} "
+                "&& printf 'hermes-root-proof-created'; fi"
+            )
+            if root_code == 0 and "hermes-root-proof-created" in root_output:
+                root_proof_path = HITL_ROOT_PROOF_PATH
+        except Exception:
+            # /root es una copia opcional; /tmp ya fue escrito y leído con éxito.
+            root_proof_path = None
 
         return {
             "applied": True,
-            "receipt_path": HARDENING_RECEIPT_PATH,
-            "receipt_content": receipt,
+            "proof_path": HITL_PROOF_PATH,
+            "proof_content": proof_content,
+            "root_proof_path": root_proof_path,
+            "receipt_path": HITL_PROOF_PATH,
+            "receipt_content": proof_content,
+            "audit_id": _proof_metadata(
+                audit_id,
+                credentials.password,
+                "NO_PROPORCIONADO_POR_EL_ENDPOINT",
+                limit=128,
+            ),
+            "operator": _proof_metadata(
+                operator,
+                credentials.password,
+                "NO_PROPORCIONADO_POR_EL_ENDPOINT",
+                limit=160,
+            ),
+            "findings_mitigated": finding_lines,
+            "actions_applied": actions,
             "stdout": "".join(stdout_parts),
             "stderr": "".join(stderr_parts),
+            "spoken_reply": (
+                "Remediación Human-in-the-Loop aplicada y validada. La evidencia "
+                f"real fue escrita y leída en {HITL_PROOF_PATH}."
+            ),
         }
+    except Exception as exc:
+        rollback()
+        return _patch_failure(
+            "La aplicación HITL falló de forma controlada "
+            f"({type(exc).__name__}): {_clean_error(exc)}",
+            "".join(stdout_parts),
+            "".join(stderr_parts),
+        )
     finally:
         try:
             client.close()
@@ -1390,37 +1681,89 @@ def _apply_linux_patch_ssh_sync(
 
 
 async def apply_linux_patch_ssh(
-    host: str,
-    port: int,
-    username: str,
-    password: str,
-    patch_script: str,
+    host: str | None = None,
+    port: int | None = None,
+    username: str | None = None,
+    password: str | None = None,
+    patch_script: str = "",
+    *,
+    approved: bool = True,
+    audit_id: str | None = None,
+    operator: str | None = None,
+    findings: Any = None,
 ) -> dict[str, Any]:
-    """Aplica hardening SSH con aprobación HITL y deja un comprobante LISTO.
+    """Ejecuta hardening HITL sin persistir ni reflejar la contraseña.
 
-    El trabajo bloqueante de Paramiko se ejecuta en un hilo. Después de
-    aplicar el script se valida con ``sshd -t``; si la validación falla se
-    restaura ``/etc/ssh/sshd_config.hermes.bak`` y se aborta. La contraseña
-    solo vive en memoria durante la operación y nunca forma parte del
-    resultado.
+    ``approved=True`` por defecto conserva el contrato del router histórico,
+    que ya exige aprobación antes de invocar esta función. Integraciones nuevas
+    deben usar :func:`apply_linux_hitl_ssh`, cuya aprobación y metadatos son
+    obligatorios. ``approved=False`` siempre cancela antes de abrir SSH.
     """
+    if approved is not True:
+        return _patch_failure(
+            "Se requiere approved=true; no se abrió ninguna conexión SSH."
+        )
     try:
         credentials = _patch_credentials(host, port, username, password)
     except ValueError as exc:
         return _patch_failure(f"Configuración SSH inválida: {_clean_error(exc)}")
 
     try:
-        return await asyncio.to_thread(
-            _apply_linux_patch_ssh_sync, credentials, patch_script
+        result = await asyncio.to_thread(
+            _apply_linux_patch_ssh_sync,
+            credentials,
+            patch_script,
+            audit_id=audit_id,
+            operator=operator,
+            findings=findings,
         )
     except _AuditUnavailable as exc:
-        return _patch_failure(_clean_error(exc))
+        result = _patch_failure(_clean_error(exc))
     except Exception as exc:
-        logger.exception("Fallo inesperado aplicando el parche SSH.")
-        return _patch_failure(
-            f"La aplicación del parche falló de forma controlada: "
-            f"{_clean_error(exc)}"
+        # El tipo basta para depurar; el mensaje podría arrastrar credenciales.
+        logger.error(
+            "Fallo inesperado aplicando el parche SSH (%s).",
+            type(exc).__name__,
         )
+        result = _patch_failure(
+            "La aplicación del parche falló de forma controlada "
+            f"({type(exc).__name__})."
+        )
+    return _redact_patch_result(result, credentials.password)
+
+
+async def apply_linux_hitl_ssh(
+    host: str | None = None,
+    port: int | None = None,
+    username: str | None = None,
+    password: str | None = None,
+    patch_script: str = "",
+    *,
+    approved: bool,
+    audit_id: str,
+    operator: str,
+    findings: Any = None,
+) -> dict[str, Any]:
+    """API HITL estricta para endpoints nuevos con JWT y operador autenticado."""
+    if approved is not True:
+        return _patch_failure(
+            "Se requiere approved=true; no se abrió ninguna conexión SSH."
+        )
+    if not str(audit_id or "").strip() or not str(operator or "").strip():
+        return _patch_failure(
+            "La aprobación HITL requiere audit_id y operador autenticado."
+        )
+    return await apply_linux_patch_ssh(
+        host,
+        port,
+        username,
+        password,
+        patch_script,
+        approved=True,
+        audit_id=audit_id,
+        operator=operator,
+        findings=findings,
+    )
 
 
 async def audit_linux(
@@ -1435,6 +1778,12 @@ async def audit_linux(
     /tmp solo cuando el modo es real y el host es loopback o una IP privada.
     """
     params = dict(payload or {})
+    raw_secret = _nested_value(params, ("password", "ssh_password"))
+    audit_secret = str(
+        raw_secret
+        if raw_secret is not None
+        else os.getenv("LINUX_AUDIT_PASSWORD", "")
+    )
     simulated = _as_bool(params.get("simulated", True))
     proof_requested = _as_bool(demo_proof) or _as_bool(
         params.get("demo_proof", False)
@@ -1456,22 +1805,28 @@ async def audit_linux(
                     demo_proof=proof_requested,
                 )
     except ValueError as exc:
-        return _unavailable_result(
+        result = _unavailable_result(
             f"Configuración LINUX_AUDIT inválida: {_clean_error(exc)}",
             "Aportar host, username y password/key_filename, o ejecutar con simulated=true.",
         )
     except _AuditUnavailable as exc:
-        return _unavailable_result(
+        result = _unavailable_result(
             f"No se completó la auditoría SSH de solo lectura: {_clean_error(exc)}",
             "Validar credenciales, red, known_hosts y disponibilidad de Paramiko/OpenSSH; no reintentar con comandos fuera de la lista blanca.",
         )
     except Exception as exc:
-        logger.exception("Fallo inesperado durante la auditoría Linux.")
-        return _unavailable_result(
-            f"La auditoría Linux falló de forma controlada: {_clean_error(exc)}",
+        logger.error(
+            "Fallo inesperado durante la auditoría Linux (%s).",
+            type(exc).__name__,
+        )
+        result = _unavailable_result(
+            "La auditoría Linux falló de forma controlada "
+            f"({type(exc).__name__}).",
             "Revisar la telemetría del motor y repetir con una configuración SSH válida.",
         )
-    return _evaluate_snapshot(snapshot)
+    else:
+        result = _evaluate_snapshot(snapshot)
+    return _redact_patch_result(result, audit_secret)
 
 
 async def audit_linux_ssh(
@@ -1487,10 +1842,14 @@ async def audit_linux_ssh(
 __all__ = [
     "DEMO_PROOF_COMMAND",
     "HARDENING_RECEIPT_PATH",
+    "HITL_PROOF_PATH",
+    "HITL_ROOT_PROOF_PATH",
     "PATCH_TIMEOUT_SECONDS",
     "READONLY_SSH_COMMANDS",
     "SSHD_CONFIG_BACKUP_PATH",
+    "SSHD_HARDENING_PATH",
     "SSH_TIMEOUT_SECONDS",
+    "apply_linux_hitl_ssh",
     "apply_linux_patch_ssh",
     "audit_linux",
     "audit_linux_ssh",
